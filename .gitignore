@@ -1,8 +1,11 @@
-data/
 _t/
 _ref/
-_scratch/
+data/
 __pycache__/
 *.pyc
 *.part
 out/
+server/ccvp
+server/ccvp.exe
+server/_t.txt
+server/_e.txt

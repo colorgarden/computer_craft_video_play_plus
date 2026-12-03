@@ -450,6 +450,116 @@ do
 end
 
 -- ======================================================================
+print("\n[10] ccvp 服务端模式")
+do
+    local SRV = "http://ccvp.test"
+    local JOB = "abc123"
+    mock.reset()
+
+    -- /health 返回 ok -> 识别为 ccvp 后端
+    mock.add_resource(SRV .. "/health", "ok")
+
+    -- 创建任务响应
+    mock.add_resource(SRV .. "/api/jobs", textutils.serializeJSON({
+        status = "success", job_id = JOB, cache_hit = false,
+    }))
+
+    -- 任务状态：已完成，120 帧 jpg
+    mock.add_resource(SRV .. "/api/jobs/" .. JOB, textutils.serializeJSON({
+        job_id = JOB, status = "completed", frames_ready = FRAMES,
+        index_bytes = FRAMES * 12, pak_bytes = 9999, format = "jpg",
+        width = 64, height = 36, fps = FPS, duration = FRAMES / FPS,
+        progress = { frames_done = FRAMES, frames_total = FRAMES, stage = "done" },
+    }))
+
+    -- 流数据：jpg 帧
+    local idx, pak, off = {}, {}, 0
+    for i = 1, FRAMES do
+        local jpeg = "\255\216" .. ("f%04d"):format(i) .. string.rep("\0", 30) .. "\255\217"
+        idx[#idx + 1] = u64be(off) .. u32be(#jpeg)
+        pak[#pak + 1] = jpeg
+        off = off + #jpeg
+    end
+    local stream_base = SRV .. "/stream/" .. JOB
+    mock.add_resource(stream_base .. "/frames.idx", table.concat(idx))
+    mock.add_resource(stream_base .. "/frames.pak", table.concat(pak))
+
+    local audio = string.rep("\128", 3 * 6000)
+    mock.add_resource(stream_base .. "/audio.dfpwm", audio)
+    mock.add_resource(stream_base .. "/audio_left.dfpwm", audio)
+    mock.add_resource(stream_base .. "/audio_right.dfpwm", audio)
+
+    local ok, err, out, calls = run_play({ SRV }, "directgpu")
+    check("服务端模式正常", ok, err)
+    local joined = table.concat(out, "\n")
+    check("识别出 ccvp 后端", joined:find("Detected ccvp backend") ~= nil,
+        joined:sub(1, 400))
+    check("创建了任务", joined:find("Job " .. JOB) ~= nil, joined:sub(1, 500))
+    check("等待就绪", joined:find("Ready:") ~= nil, joined:sub(1, 600))
+    check("Stream base 指向 /stream", joined:find("/stream/" .. JOB) ~= nil,
+        joined:sub(1, 700))
+    check("DirectGPU 收到 JPEG", calls.decoded > 0, calls.decoded)
+    check("区域尺寸来自任务", calls.region and calls.region[3] == 64,
+        calls.region and table.concat(calls.region, ","))
+end
+
+print("\n[11] -server 指定后端 + B 站源")
+do
+    local SRV = "http://ccvp.test2"
+    mock.reset()
+    mock.add_resource(SRV .. "/health", "ok")
+    mock.add_resource(SRV .. "/api/jobs", textutils.serializeJSON({
+        status = "success", job_id = "j2", cache_hit = true,
+    }))
+    mock.add_resource(SRV .. "/api/jobs/j2", textutils.serializeJSON({
+        job_id = "j2", status = "completed", frames_ready = 20,
+        format = "jpg", width = 64, height = 36, fps = FPS, duration = 1,
+        progress = { frames_total = 20 },
+    }))
+    local idx, pak, off = {}, {}, 0
+    for i = 1, 20 do
+        local jpeg = "\255\216" .. ("g%04d"):format(i) .. string.rep("\0", 20) .. "\255\217"
+        idx[#idx + 1] = u64be(off) .. u32be(#jpeg)
+        pak[#pak + 1] = jpeg
+        off = off + #jpeg
+    end
+    mock.add_resource(SRV .. "/stream/j2/frames.idx", table.concat(idx))
+    mock.add_resource(SRV .. "/stream/j2/frames.pak", table.concat(pak))
+
+    -- base 是一个普通 URL（会被当作视频源），-server 指定后端
+    local ok, err, out = run_play({ "http://example.com/v.mp4", "-server", SRV }, "directgpu")
+    check("-server 模式正常", ok, err)
+    local joined = table.concat(out, "\n")
+    check("识别出后端", joined:find("Detected ccvp backend") ~= nil, joined:sub(1, 400))
+    check("命中复用", joined:find("reused") ~= nil, joined:sub(1, 500))
+end
+
+print("\n[12] /health 不匹配时回退静态模式")
+do
+    mock.reset()
+    -- 没有 /health，只有 manifest.json
+    local idx, pak, off = {}, {}, 0
+    for i = 1, 20 do
+        local png = "\137PNG\r\n\26\n" .. ("h%04d"):format(i) .. string.rep("\0", 20)
+        idx[#idx + 1] = u64be(off) .. u32be(#png)
+        pak[#pak + 1] = png
+        off = off + #png
+    end
+    mock.add_resource(BASE .. "/frames.idx", table.concat(idx))
+    mock.add_resource(BASE .. "/frames.pak", table.concat(pak))
+    mock.add_resource(BASE .. "/manifest.json", textutils.serializeJSON({
+        version = 1, name = "static", fps = FPS, width = 64, height = 36,
+        frames = 20, duration = 1, frames_file = "frames", format = "png",
+    }))
+
+    local ok, err, out = run_play({ BASE }, "tmgpu")
+    check("静态模式正常", ok, err)
+    local joined = table.concat(out, "\n")
+    check("没有误判为后端", joined:find("Detected ccvp backend") == nil, joined:sub(1, 300))
+    check("读到静态 manifest", joined:find("static") ~= nil, joined:sub(1, 400))
+end
+
+-- ======================================================================
 os.clock = real_clock
 print("\n" .. string.rep("=", 60))
 print(("通过 %d 项, 失败 %d 项"):format(pass, fail))

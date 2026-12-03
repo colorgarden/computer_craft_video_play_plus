@@ -38,13 +38,28 @@
     }
 ]]
 
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 
 -- ---------------------------------------------------------------------
--- 默认清单地址（可用 -base 覆盖，或直接把 URL 作为第一个参数）
+-- 镜像源
 -- ---------------------------------------------------------------------
-local DEFAULT_BASE =
-    "https://raw.githubusercontent.com/colorgarden/computer_craft_video_play_plus/main/src"
+-- 按顺序尝试，第一个成功的就用。可用 -mirror <n> 固定某一个，
+-- 或 -base <url> 完全自定义。
+--
+-- 镜像判定标准：能取到 files.json 且条目数 > 0。取到清单后，
+-- 用清单里的 base 字段作为**该镜像自己的**文件前缀，而不是回落到默认值，
+-- 这样 Gitea 镜像的 raw 路径格式与 GitHub 不同也能正常工作。
+local MIRRORS = {
+    {
+        name = "github",
+        base = "https://raw.githubusercontent.com/colorgarden/computer_craft_video_play_plus/main/src",
+    },
+    {
+        name = "liulikeji",
+        -- Gitea 的 raw 路径是 /raw/branch/<branch>/<path>
+        base = "https://git.liulikeji.cn/color_garden/computer_craft_video_play_plus/raw/branch/main/src",
+    },
+}
 
 local MANIFEST_NAME = "files.json"
 
@@ -75,12 +90,17 @@ Usage: installer [target_dir] [options]
   或 <url>        直接给清单目录的 URL
 
 Options:
-  -base <url>     清单目录（默认 GitHub raw）
+  -mirror <n>     镜像序号或名字（1=github, 2=liulikeji），默认自动尝试
+  -base <url>     清单目录（覆盖镜像列表）
   -verify         额外做 sha1 校验（较慢）
   -force          覆盖已存在的文件
   -list           只打印清单，不下载
   -no-support     不安装 speakerlib / cc_big_http
   -help           显示本帮助
+
+Mirrors:
+  1. github      raw.githubusercontent.com
+  2. liulikeji   git.liulikeji.cn（国内加速）
 ]]
 
 -- ---------------------------------------------------------------------
@@ -88,7 +108,8 @@ Options:
 -- ---------------------------------------------------------------------
 local opts = {
     target = nil,
-    base = DEFAULT_BASE,
+    base = nil,            -- nil = 用镜像列表
+    mirror = nil,          -- 指定镜像
     verify = false,
     force = false,
     list_only = false,
@@ -107,6 +128,9 @@ do
         elseif a == "-base" and nxt then
             opts.base = nxt
             i = i + 1
+        elseif a == "-mirror" and nxt then
+            opts.mirror = nxt
+            i = i + 1
         elseif a == "-verify" then
             opts.verify = true
         elseif a == "-force" then
@@ -124,8 +148,29 @@ do
     end
 end
 
-if opts.base:sub(-1) == "/" then
+if opts.base and opts.base:sub(-1) == "/" then
     opts.base = opts.base:sub(1, -2)
+end
+
+--- 根据 -mirror 生成待尝试的镜像列表
+local function resolve_mirrors()
+    if opts.base then
+        return { { name = "custom", base = opts.base } }
+    end
+    if not opts.mirror then
+        return MIRRORS
+    end
+    local want = tostring(opts.mirror):lower()
+    for idx, m in ipairs(MIRRORS) do
+        if want == tostring(idx) or want == m.name then
+            return { m }
+        end
+    end
+    -- 也接受完整 URL
+    if opts.mirror:match("^https?://") then
+        return { { name = "custom", base = opts.mirror } }
+    end
+    return MIRRORS
 end
 
 -- 目标目录：默认当前工作目录
@@ -265,21 +310,46 @@ local function sha1_hex(str)
 end
 
 -- ---------------------------------------------------------------------
--- 取清单
+-- 取清单（按镜像顺序尝试，第一个成功的就用）
 -- ---------------------------------------------------------------------
-local manifest_url = opts.base .. "/" .. MANIFEST_NAME
-print("Fetching manifest: " .. manifest_url)
+-- 关键点：清单里的 base 字段指向**该镜像自己的** raw 前缀。
+-- GitHub 是 raw.githubusercontent.com/.../main/src，
+-- Gitea 是 git.liulikeji.cn/.../raw/branch/main/src，两者路径格式不同，
+-- 所以绝不能把 GitHub 的 base 硬套到 Gitea 上。
+local manifest, manifest_base, used_mirror
+local attempts = resolve_mirrors()
 
-local manifest_body, mfetch_err = fetch(manifest_url, 25, 3)
-local manifest = manifest_body and parse_json(manifest_body) or nil
+for _, m in ipairs(attempts) do
+    local url = m.base .. "/" .. MANIFEST_NAME
+    print(("Fetching manifest [%s]: %s"):format(m.name, url))
+    local body, err = fetch(url, 25, 2)
+    local parsed = body and parse_json(body) or nil
+
+    if parsed and type(parsed.files) == "table" and #parsed.files > 0 then
+        manifest = parsed
+        used_mirror = m.name
+        -- 优先用清单声明的 base，但必须是 http(s) 地址；
+        -- 否则回落到当前镜像的 base，避免清单写死导致镜像失效。
+        local declared = parsed.base
+        if type(declared) == "string" and declared:match("^https?://") then
+            manifest_base = declared
+        else
+            manifest_base = m.base
+        end
+        print(("  ok: %d files, mirror=%s"):format(#parsed.files, m.name))
+        break
+    end
+
+    say(("  失败: %s"):format(tostring(err or "清单为空或格式错误")), C.orange)
+end
 
 if not manifest then
-    say("清单获取失败: " .. tostring(mfetch_err or "解析错误"), C.orange)
-    say("回退到内置文件列表（不含 sha1 校验）", C.orange)
+    say("所有镜像都取不到清单，回退到内置文件列表（不含 sha1 校验）", C.orange)
+    local fallback_base = (attempts[1] and attempts[1].base) or ""
     manifest = {
         name = "computer_craft_video_play_plus",
         version = "unknown",
-        base = opts.base,
+        base = fallback_base,
         entry = "play.lua",
         files = {},
         dirs = {},
@@ -288,12 +358,15 @@ if not manifest then
     for _, name in ipairs(FALLBACK_FILES) do
         manifest.files[#manifest.files + 1] = { path = name }
     end
+    manifest_base = fallback_base
+    used_mirror = "fallback"
 end
 
-local base = (manifest.base and #manifest.base > 0) and manifest.base or opts.base
+local base = manifest_base
 if base:sub(-1) == "/" then base = base:sub(1, -2) end
 
 say(("Installing %s v%s"):format(tostring(manifest.name or "?"), tostring(manifest.version or "?")), C.cyan)
+print(("  mirror: %s"):format(tostring(used_mirror)))
 print(("  base: %s"):format(base))
 print(("  files: %d (%s)"):format(#manifest.files, human(manifest.total_bytes or 0)))
 

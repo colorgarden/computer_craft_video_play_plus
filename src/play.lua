@@ -156,6 +156,9 @@ local opts = {
     resolution = nil,
     page = 1,
     prefer_height = 360,
+    fps = 20,
+    batch = 10,
+    video_source = nil,   -- 服务端模式下要打包的源（URL 或直链）
 }
 
 do
@@ -188,6 +191,15 @@ do
             i = i + 1
         elseif a == "-res" and nxt then
             opts.resolution = tonumber(nxt)
+            i = i + 1
+        elseif a == "-server" and nxt then
+            opts.server = nxt
+            i = i + 1
+        elseif a == "-fps" and nxt then
+            opts.fps = math.max(1, math.min(60, tonumber(nxt) or 20))
+            i = i + 1
+        elseif a == "-batch" and nxt then
+            opts.batch = math.max(1, math.min(32, tonumber(nxt) or 10))
             i = i + 1
         elseif a == "-t" and nxt then
             opts.start = math.max(0, tonumber(nxt) or 0)
@@ -222,17 +234,24 @@ if not opts.base then
 end
 
 -- ---------------------------------------------------------------------
--- 输入判定：B 站地址 -> 先解析直链，再走 Range 播放
+-- 输入判定
 -- ---------------------------------------------------------------------
--- 上游 GMapiServer 支持 video_bv；这里把 B 站解析直接搬到 CC 端，
--- 由 bilibili.lua 完成（移植自 yt-dlp 的 wbi 签名与 playurl 调用）。
+-- 三种输入：
+--   1. ccvp 服务地址       -> 创建任务，边转边播（多客户端共享）
+--   2. 静态包目录          -> 直接读 manifest.json
+--   3. B 站地址            -> 解析直链，作为 video_source 交给服务端打包
+--
+-- B 站解析在 CC 端完成（移植自 yt-dlp 的 wbi 签名与 playurl），
+-- 但解出的 m4s 是 H.264/HEVC，CC 解不了，必须交给 ccvp 后端转成 JPEG。
 local bili_stream = nil
+local bili_url = nil
 
 do
     local ok_bili, bili = pcall(require, "bilibili")
     if ok_bili and bili then
         local parsed = bili.parse_url(opts.base)
         if parsed then
+            bili_url = opts.base
             print("Detected Bilibili URL: " .. opts.base)
             print("Resolving direct stream URLs (wbi signed)...")
 
@@ -243,17 +262,14 @@ do
             })
             if not stream then
                 print("Bilibili resolve failed: " .. tostring(err))
-                print("Falling back to treating input as a static base URL.")
             else
                 bili_stream = stream
                 print(("  %s  %s  %s"):format(
                     tostring(stream.title or "?"),
                     tostring(stream.quality_name or stream.quality or "?"),
                     stream.height and (tostring(stream.width) .. "x" .. tostring(stream.height)) or ""))
-                print(("  video: %s"):format(tostring(stream.video_url):sub(1, 72) .. "..."))
-                if stream.audio_url then
-                    print(("  audio: %s"):format(tostring(stream.audio_url):sub(1, 72) .. "..."))
-                end
+                -- 服务端模式下，把直链交给后端打包
+                opts.video_source = stream.video_url
             end
         end
     end
@@ -266,6 +282,118 @@ end
 if base:sub(-1) == "/" then base = base:sub(1, -2) end
 
 -- ---------------------------------------------------------------------
+-- 后端模式
+-- ---------------------------------------------------------------------
+-- 三种情形：
+--   a) base 本身就是 ccvp 服务地址  -> 用它当服务端，源也用 base（服务端会拒绝）
+--   b) -server 指定了服务地址        -> 用它当服务端，base 作为视频源
+--   c) 都不是                        -> 静态包模式
+--
+-- 判定：探测 /health 是否返回 "ok"。
+local server_mode = false
+local job_id = nil
+local server_url = opts.server
+
+local function probe_server(url)
+    if type(url) ~= "string" or url == "" then return false end
+    local handle = http.get(url .. "/health", { ["Accept"] = "text/plain" }, false)
+    if not handle then return false end
+    local code = handle.getResponseCode()
+    local body = handle.readAll()
+    handle.close()
+    return code == 200 and type(body) == "string" and body:sub(1, 2) == "ok"
+end
+
+if server_url then
+    if server_url:sub(-1) == "/" then server_url = server_url:sub(1, -2) end
+    server_mode = probe_server(server_url)
+    if not server_mode then
+        print("[W] -server " .. server_url .. " 不是 ccvp 服务（/health 不匹配）")
+    end
+elseif probe_server(base) then
+    server_mode = true
+    server_url = base
+end
+
+if server_mode then
+    print("Detected ccvp backend: " .. server_url)
+    -- 没有显式视频源时，base 就是源
+    if not opts.video_source then
+        opts.video_source = base
+    end
+end
+
+if server_mode then
+    -- 组装打包参数：分辨率对齐当前显示后端
+    local pre_backend = renderer.detect({ debug = false, prefer = opts.backend or "directgpu" })
+    local want_format = "jpg"
+    local want_w, want_h = 64, 36
+    if pre_backend then
+        want_format = renderer.expected_format(pre_backend.kind)
+        want_w, want_h = pre_backend.width, pre_backend.height
+        pre_backend:teardown()
+    end
+
+    local req_body = textutils.serializeJSON({
+        video_url = opts.video_source,
+        w = want_w,
+        h = want_h,
+        fps = opts.fps or 20,
+        format = want_format,
+        audio = opts.audio_mode ~= "off",
+    })
+
+    print(("Requesting job: %dx%d @%dfps %s")
+        :format(want_w, want_h, opts.fps or 20, want_format))
+    local handle, err = http.post(server_url .. "/api/jobs", req_body,
+        { ["Content-Type"] = "application/json" })
+    if not handle then
+        print("Job creation failed: " .. tostring(err))
+        return
+    end
+    local code = handle.getResponseCode()
+    local body = handle.readAll()
+    handle.close()
+
+    local okj, resp = pcall(textutils.unserializeJSON, body)
+    if not okj or type(resp) ~= "table" or not resp.job_id then
+        print("Bad response from server: " .. tostring(body):sub(1, 200))
+        return
+    end
+    job_id = resp.job_id
+    print(("Job %s%s"):format(job_id, resp.cache_hit and " (reused)" or ""))
+
+    -- 轮询到首批帧就绪
+    local waited = 0
+    while waited < 90 do
+        local h2 = http.get(server_url .. "/api/jobs/" .. job_id)
+        if h2 then
+            local sbody = h2.readAll()
+            h2.close()
+            local ok2, snap = pcall(textutils.unserializeJSON, sbody)
+            if ok2 and type(snap) == "table" then
+                if snap.status == "error" then
+                    print("Job failed: " .. tostring(snap.error))
+                    return
+                end
+                local ready = tonumber(snap.frames_ready) or 0
+                if ready >= (opts.batch or 10) or snap.status == "completed" then
+                    local total = tonumber(snap.progress and snap.progress.frames_total) or 0
+                    print(("Ready: %d/%d frames"):format(ready, total))
+                    break
+                end
+            end
+        end
+        sleep(0.5)
+        waited = waited + 0.5
+    end
+
+    -- 任务模式下，数据根目录是 /stream/<id>
+    base = server_url .. "/stream/" .. job_id
+    print("Stream base: " .. base)
+end
+
+-- ---------------------------------------------------------------------
 -- LOGO（上游资源，行为一致）
 -- ---------------------------------------------------------------------
 if file_exists(mypath .. "/logo.lua") then
@@ -273,7 +401,7 @@ if file_exists(mypath .. "/logo.lua") then
 end
 
 -- ---------------------------------------------------------------------
--- manifest
+-- manifest（静态包模式）
 -- ---------------------------------------------------------------------
 local function fetch_json(url)
     local handle, err = http.get(url, { ["Accept"] = "application/json" }, false)
@@ -289,10 +417,55 @@ end
 term.clear()
 term.setCursorPos(1, 1)
 
-local manifest, merr = fetch_json(base .. "/manifest.json")
+-- 服务端模式下没有静态 manifest.json，用任务快照合成一份等价结构，
+-- 这样下游代码（帧源、音频、HUD）完全不用区分两种模式。
+local manifest, merr
+
+if server_mode then
+    local h = http.get(server_url .. "/api/jobs/" .. job_id)
+    if h then
+        local sbody = h.readAll()
+        h.close()
+        local ok, snap = pcall(textutils.unserializeJSON, sbody)
+        if ok and type(snap) == "table" then
+            manifest = {
+                name = "job-" .. job_id,
+                fps = tonumber(snap.fps) or 20,
+                width = tonumber(snap.width) or 64,
+                height = tonumber(snap.height) or 36,
+                frames = tonumber(snap.progress and snap.progress.frames_total) or 0,
+                duration = tonumber(snap.duration) or 0,
+                format = tostring(snap.format or "jpg"),
+                frames_file = "frames",
+                audio = (opts.audio_mode ~= "off") and {
+                    bytes_per_second = 6000,
+                    tracks = {
+                        mix = "audio.dfpwm",
+                        left = "audio_left.dfpwm",
+                        right = "audio_right.dfpwm",
+                    },
+                } or nil,
+            }
+            -- 总帧数优先用实际产出（转码中 total 可能还在变）
+            if tonumber(snap.frames_ready) and snap.frames_ready > 0 then
+                manifest.frames = math.max(manifest.frames, snap.frames_ready)
+            end
+        end
+    end
+    if not manifest then
+        merr = "无法读取任务状态"
+    end
+else
+    manifest, merr = fetch_json(base .. "/manifest.json")
+end
+
 if not manifest then
     print("Failed to read manifest: " .. tostring(merr))
-    print("Make sure manifest.json exists (generated by tools/pack.py)")
+    if server_mode then
+        print("Job " .. tostring(job_id) .. " status unavailable")
+    else
+        print("Make sure manifest.json exists (generated by pack) or point at a ccvp server")
+    end
     return
 end
 

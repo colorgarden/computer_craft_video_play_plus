@@ -39,6 +39,18 @@ DEFAULT_BASE = (
 )
 DEFAULT_VERSION = "2.0.0"
 
+# 所有已知镜像。清单里的 base 只写主源（GitHub），
+# 但额外记录 mirrors 字段供调试/文档使用。
+# 注意：Gitea 的 raw 路径格式与 GitHub 不同，installer 会优先读清单的 base，
+# 读不到时回落到「当前正在用的镜像」地址，所以镜像切换不会因清单写死而失效。
+MIRRORS = {
+    "github": DEFAULT_BASE,
+    "liulikeji": (
+        "https://git.liulikeji.cn/color_garden/"
+        "computer_craft_video_play_plus/raw/branch/main/src"
+    ),
+}
+
 # 这些文件由 installer 自己下载，不进清单（避免自举循环）
 SKIP = {"installer.lua", "files.json"}
 

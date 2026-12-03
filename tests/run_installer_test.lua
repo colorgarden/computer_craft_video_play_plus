@@ -285,6 +285,106 @@ do
 end
 
 -- ======================================================================
+print("\n[11] 镜像源")
+do
+    -- GitHub 不可达、Gitea 可达：应自动切换到第 2 个镜像
+    local GH = "https://raw.githubusercontent.com/colorgarden/computer_craft_video_play_plus/main/src"
+    local GL = "https://git.liulikeji.cn/color_garden/computer_craft_video_play_plus/raw/branch/main/src"
+
+    mock.reset()
+    -- 只注册 Gitea 的文件，GitHub 全部 404
+    for name, body in pairs(FILES) do
+        mock.add_resource(GL .. "/" .. name, body)
+    end
+    for name, body in pairs(SUPPORT) do
+        mock.add_resource("https://git.test/" .. name, body)
+    end
+    -- Gitea 的清单：base 指向 Gitea 自己
+    local entries = {}
+    for name, body in pairs(FILES) do
+        entries[#entries + 1] = { path = name, size = #body }
+    end
+    mock.add_resource(GL .. "/files.json", textutils.serializeJSON({
+        name = "ccvp", version = "2.0.0", base = GL, entry = "play.lua",
+        files = entries, dirs = {}, support = {},
+    }))
+
+    local ok, err, out = run_installer({})
+    check("自动切换镜像不崩溃", ok, err)
+    local joined = out
+    check("尝试了 github", joined:find("Fetching manifest %[github%]") ~= nil,
+        joined:sub(1, 400))
+    check("尝试了 liulikeji", joined:find("Fetching manifest %[liulikeji%]") ~= nil,
+        joined:sub(1, 600))
+    check("使用了 liulikeji", joined:find("mirror: liulikeji") ~= nil,
+        joined:sub(1, 600))
+    check("base 指向 Gitea", joined:find("git%.liulikeji%.cn") ~= nil,
+        joined:sub(1, 600))
+    check("文件确实写入", vfs["play.lua"] == FILES["play.lua"], vfs["play.lua"])
+end
+
+print("\n[12] -mirror 指定镜像")
+do
+    local GL = "https://git.liulikeji.cn/color_garden/computer_craft_video_play_plus/raw/branch/main/src"
+    mock.reset()
+    for name, body in pairs(FILES) do
+        mock.add_resource(GL .. "/" .. name, body)
+    end
+    local entries = {}
+    for name, body in pairs(FILES) do
+        entries[#entries + 1] = { path = name, size = #body }
+    end
+    mock.add_resource(GL .. "/files.json", textutils.serializeJSON({
+        name = "ccvp", version = "2.0.0", base = GL, entry = "play.lua",
+        files = entries, dirs = {}, support = {},
+    }))
+
+    -- 指定 github 时不应尝试 Gitea，且会失败
+    local ok, err, out = run_installer({ "-mirror", "github" })
+    check("指定镜像不崩溃", ok, err)
+    local joined = out
+    check("只尝试了 github", joined:find("Fetching manifest %[liulikeji%]") == nil,
+        joined:sub(1, 400))
+    check("回退到内置列表", joined:find("回退") ~= nil or joined:find("fallback") ~= nil,
+        joined:sub(1, 500))
+
+    -- 指定名字
+    local ok2, err2, out2 = run_installer({ "-mirror", "liulikeji" })
+    check("按名字指定镜像", ok2, err2)
+    check("使用了 liulikeji", out2:find("mirror: liulikeji") ~= nil)
+
+    -- 指定序号
+    local ok3, err3, out3 = run_installer({ "-mirror", "2" })
+    check("按序号指定镜像", ok3, err3)
+    check("序号 2 = liulikeji", out3:find("mirror: liulikeji") ~= nil)
+end
+
+print("\n[13] 清单 base 缺失时回落到镜像 base")
+do
+    local GL = "https://git.liulikeji.cn/color_garden/computer_craft_video_play_plus/raw/branch/main/src"
+    mock.reset()
+    for name, body in pairs(FILES) do
+        mock.add_resource(GL .. "/" .. name, body)
+    end
+    local entries = {}
+    for name, body in pairs(FILES) do
+        entries[#entries + 1] = { path = name, size = #body }
+    end
+    -- 清单里故意不写 base
+    mock.add_resource(GL .. "/files.json", textutils.serializeJSON({
+        name = "ccvp", version = "2.0.0", entry = "play.lua",
+        files = entries, dirs = {}, support = {},
+    }))
+
+    local ok, err, out = run_installer({ "-mirror", "liulikeji" })
+    check("无 base 字段不崩溃", ok, err)
+    check("仍能写入文件", vfs["play.lua"] == FILES["play.lua"], vfs["play.lua"])
+    check("base 用镜像地址",
+        out:find("base: " .. GL:gsub("%-", "%%-")) ~= nil,
+        out:sub(1, 600))
+end
+
+-- ======================================================================
 print("\n" .. string.rep("=", 60))
 print(("通过 %d 项, 失败 %d 项"):format(pass, fail))
 os.exit(fail == 0 and 0 or 1)

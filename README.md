@@ -1,39 +1,40 @@
 # computer_craft_video_play_plus
 
-CC:T 视频播放器 —— **纯 CC 端实现，用 HTTP Range 逐帧取画面、按窗口取音频**。
+CC:T 视频播放器 —— **HTTP Range 逐帧取画面、按窗口取音频**。
 
 参考上游：
 
 * 前端 <https://git.liulikeji.cn/xingluo/computer_craft_video_play>
 * 后端 <https://git.liulikeji.cn/xingluo/GMapiServer>
 
-本仓库**不保留后端**。上游那条「CC → Python 服务 → yt-dlp 下载 → ffmpeg 拆帧 →
-轮询任务 → 打包下发」的链路被彻底拿掉，改成：
+上游那条「CC → Python 服务 → yt-dlp 下载 → ffmpeg 拆帧 → 轮询任务 → 打包下发」
+的链路被重做成：
 
 ```
-视频 ──pack.py（离线一次）──> 静态文件 ──HTTP Range──> CC 端解码播放
-        manifest.json            (任意支持 Range 的服务器)
-        frames.idx / frames.pak
-        audio*.dfpwm
+视频 ──ccvp 后端（ffmpeg 转码）──> frames.idx / frames.pak ──HTTP Range──> CC 播放
+       支持多客户端共享同一任务      audio*.dfpwm              DirectGPU / tm_gpu
 ```
 
-运行时不依赖任何 API，只要一个静态文件服务器。
+两种运行方式：
+
+| 方式 | 适合 | 需要常驻进程 |
+| --- | --- | --- |
+| **ccvp 服务**（推荐） | 多客户端、边转边播、B 站 | 是（Go 单文件） |
+| **离线打包** | 一次性、纯静态托管 | 否（`pack.py` 或 `ccvp pack`） |
 
 ---
 
-## 为什么必须逐帧取
-
-CC 的 Lua 没有 H.264/VP9 解码器，也没有 ffmpeg。能做的只有三件事：
+## 架构
 
 | 环节 | 谁做 | 说明 |
 | --- | --- | --- |
-| 解 I/P/B 帧、抽帧 | **打包机**（PC） | ffmpeg 完整解码后输出独立帧 |
-| 存帧和索引 | **静态服务器** | 任意支持 Range 的 HTTP 服务 |
-| 取字节 | **CC** | `http` + Range |
-| 解帧 | **CC** | DirectGPU（Java 侧 STBImage）/ tm_gpu（Lua 传字节） |
+| 解 I/P/B 帧、抽帧、转 DFPWM | **后端**（Go + ffmpeg） | ffmpeg 完整解码后输出独立帧 |
+| 存帧和索引 | **后端** | 定长索引 + 连续流 |
+| 按需取字节 | **CC** | `http` + RFC 7233 Range |
+| 解帧 | **CC** | DirectGPU（Java 侧 STBImage）/ tm_gpu |
 | 播音频 | **CC** | `cc.audio.dfpwm` / `speakerlib` |
 
-**CC 上不跑 ffmpeg。** 视频解码发生在打包阶段，运行时 CC 只取已经解好的独立帧。
+**CC 上不跑 ffmpeg，也不解 H.264。** 视频解码在后端完成，CC 只取已经解好的独立帧。
 
 ### 为什么必须逐帧
 
@@ -44,11 +45,19 @@ CC 的 Lua 没有 H.264/VP9 解码器，也没有 ffmpeg。能做的只有：
 | JPEG / PNG（图形外设内置 STBImage） | H.264 / H.265 / AV1 / VP9 |
 | DFPWM（`cc.audio.dfpwm`） | AAC / MP3 / Opus |
 
-所以「转码」只能在打包阶段完成，运行时是「按需取已经转好的帧」。
-
-**关键点**：PNG 和 JPEG 每帧自包含，没有跨帧参考。所以索引表里的 `(offset, length)`
+**关键点**：JPEG/PNG 每帧自包含，没有跨帧参考。所以索引表里的 `(offset, length)`
 可以任意跳读，seek 到第 5000 帧和读第 1 帧成本一样。如果保留码流，B 帧的双向预测
 会让随机访问退化成「必须从头解码到这个 GOP」，CC 的算力做不到。
+
+实测 B 站 AVC 360P 的 GOP 结构：**IDR 间隔 125 帧**，每 GOP 内 1 个 I 帧 + 124 个
+P/B 帧，帧间强依赖——这就是为什么不能在 CC 端解。
+
+| CC 能解的 | CC 不能解的 |
+| --- | --- |
+| JPEG / PNG（图形外设内置 STBImage） | H.264 / H.265 / AV1 / VP9 |
+| DFPWM（`cc.audio.dfpwm`） | AAC / MP3 / Opus |
+
+所以「转码」只能在**后端**完成，运行时 CC 是「按需取已经转好的帧」。
 
 ---
 
@@ -90,43 +99,70 @@ Lua 完全不碰像素。tm_gpu 需要 `decodeImage(table.unpack(bytes))`，每�
 
 ## 快速开始
 
-### 1. 打包
+### 方式 A：ccvp 服务（推荐，支持多客户端）
+
+#### 1. 编译并启动
 
 ```bash
-python tools/pack.py video.mp4 -o out --fps 20 --width 64 --height 36
+cd server
+go build -o ccvp ./cmd/ccvp
+./ccvp serve -addr :8080 -data ./data
 ```
 
-参数：
+单文件二进制，无运行时依赖。交叉编译：
+
+```bash
+GOOS=linux GOARCH=amd64 go build -o ccvp-linux ./cmd/ccvp
+```
+
+#### 2. CC 端直接播放
+
+```bash
+play http://192.168.1.10:8080/                     # base 就是服务地址
+play http://192.168.1.10:8080/ -debug
+play "https://www.bilibili.com/video/BV1xx411c7mD" -server http://192.168.1.10:8080/
+```
+
+客户端会自动：探测 `/health` → 创建任务（同参数复用）→ 轮询到首批帧就绪 → 开始播放。
+
+**多个 CC 同时请求同一个视频时，后端只跑一次 ffmpeg**，所有客户端读同一份产物。
+
+#### 3. 服务参数
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--format` | `jpg` | `jpg` 给 DirectGPU（推荐）/ `png` 给 tm_gpu |
-| `--jpeg-quality` | 5 | JPEG 质量 2(最好)–31(最差) |
-| `--fps` | 20 | 抽帧帧率 |
-| `--width` / `--height` | 64 / 36 | 目标分辨率（应对齐显示像素尺寸） |
-| `--pix-fmt` | `pal8` | 仅 `--format png`：`pal8` 省带宽 / `rgb24` 高彩 |
-| `--fit` | `pad` | `pad` 补边 / `fit` 等比 / `stretch` 拉伸 |
-| `--audio` | `stereo` | `none` / `mono` / `stereo` |
-| `--page` | 1 | B 站分 P 序号 |
-| `--prefer-height` | 360 | B 站优先清晰度高度 |
+| `-addr` | `:8080` | 监听地址 |
+| `-data` | `./data` | 产物根目录 |
+| `-ttl` | `2h` | 任务保留时长 |
+| `-max-jobs` | 64 | 任务上限 |
+| `-max-range` | 8 MiB | 单次 Range 上限 |
+| `-ffmpeg` / `-ffprobe` | PATH | 可执行文件路径 |
+| `-verbose` | 关 | 打印每个请求 |
 
-输入支持**本地文件**、**http(s) URL**、**B 站地址**。下载按 yt-dlp 的思路实现：
-先探测、支持断点续传、校验 `Content-Range`、分块写入、失败重试。
+详见 [server/README.md](server/README.md)。
 
-B 站地址会自动解析成 dash 直链（音视频分离，分别下载后各自转码）：
+---
+
+### 方式 B：离线打包 + 静态托管
+
+#### 1. 打包
 
 ```bash
-python tools/pack.py "https://www.bilibili.com/video/BV1xx411c7mD" -o out
-python tools/pack.py BV1xx411c7mD -o out --page 2 --prefer-height 480
-python tools/pack.py "https://www.bilibili.com/bangumi/play/ep21495" -o out
+./ccvp pack video.mp4 -o out            # Go 版
+python tools/pack.py video.mp4 -o out   # Python 版（等价）
 ```
 
-| 参数 | 说明 |
-| --- | --- |
-| `--page` | 分 P 序号（默认 1） |
-| `--prefer-height` | 优先清晰度高度（默认 360，未登录通常最高 480） |
+| 参数（Go / Python） | 默认 | 说明 |
+| --- | --- | --- |
+| `-format` / `--format` | `jpg` | `jpg` 给 DirectGPU（推荐）/ `png` 给 tm_gpu |
+| `-q` / `--jpeg-quality` | 5 | JPEG 质量 2(最好)–31(最差) |
+| `-fps` / `--fps` | 20 | 抽帧帧率 |
+| `-w` `-h` / `--width` `--height` | 64 / 36 | 目标分辨率（应对齐显示像素尺寸） |
+| `-pix-fmt` / `--pix-fmt` | `pal8` | 仅 png：`pal8` 省带宽 / `rgb24` 高彩 |
+| `-fit` / `--fit` | `pad` | `pad` 补边 / `fit` 等比 / `stretch` 拉伸 |
+| `-no-audio` / `--audio none` | 转音频 | 不转音频 |
 
-### 2. 起静态服务
+#### 2. 起静态服务
 
 ```bash
 python tools/serve.py out --port 8080
@@ -145,11 +181,12 @@ wget https://raw.githubusercontent.com/colorgarden/computer_craft_video_play_plu
 installer
 ```
 
-安装器会：取 `files.json` 清单 → 逐个下载文件 → 按 `size` 校验 → 打印入口命令。
+安装器会：按镜像顺序取 `files.json` → 逐个下载文件 → 按 `size` 校验 → 打印入口命令。
 
 ```
 installer                        安装到当前目录
 installer <目标目录>              安装到指定目录
+installer -mirror <n>            指定镜像（1=github, 2=liulikeji，或名字）
 installer -base <url>            自定义清单目录
 installer -verify                sha1 强校验（较慢）
 installer -force                 覆盖已存在文件
@@ -157,13 +194,35 @@ installer -list                  只打印清单
 installer -no-support            不装 speakerlib / cc_big_http
 ```
 
-也支持从本地仓库直接安装：`installer -base http://192.168.1.10:8080/src`
+#### 镜像源
+
+安装器内置两个镜像，**自动按顺序尝试，第一个成功的就用**：
+
+| 序号 | 名字 | 地址 |
+| --- | --- | --- |
+| 1 | `github` | `raw.githubusercontent.com/colorgarden/computer_craft_video_play_plus/main/src` |
+| 2 | `liulikeji` | `git.liulikeji.cn/colorgarden/computer_craft_video_play_plus/raw/branch/main/src` |
+
+```bash
+installer -mirror 2        # 强制走国内镜像
+installer -mirror liulikeji
+```
+
+**为什么不能硬编码 base**：GitHub 的 raw 路径是 `.../main/src`，Gitea 是
+`.../raw/branch/main/src`，两者格式不同。安装器读取清单里的 `base` 字段，该字段
+指向**该镜像自己的**前缀；清单缺 `base` 时回落到当前镜像地址，所以换镜像不会失效。
+
+从本地/局域网安装：
+
+```bash
+installer -base http://192.168.1.10:8080/src
+```
 
 ### 4. 播放
 
 ```bash
 play http://192.168.1.10:8080/                                   # 静态包
-play "https://www.bilibili.com/video/BV1xx411c7mD" -debug         # B 站直连
+play "https://www.bilibili.com/video/BV1xx411c7mD" -debug         # B 站（解析后提示打包）
 play http://192.168.1.10:8080/ -audio range -t 30                 # 从 30 秒起
 ```
 
@@ -218,6 +277,45 @@ play http://192.168.1.10:8080/ -audio range -t 30                 # 从 30 秒�
 * `os.time()` 在 CC 里是世界时间，签名用 `os.epoch("utc")/1000`
 * `__INITIAL_STATE__` 是 JS 对象字面量（裸 key、`undefined`、尾逗号），需要容错解析
 * 不做登录，未登录清晰度上限通常 480P
+
+### `play <bilibili-url>` 的行为
+
+CC 端解析出 dash 直链后，**交给 ccvp 后端转码**，然后正常播放：
+
+```bash
+play "https://www.bilibili.com/video/BV1xx411c7mD" -server http://192.168.1.10:8080/
+```
+
+```
+Detected Bilibili URL: https://www.bilibili.com/video/BV1xx411c7mD
+Resolving direct stream URLs (wbi signed)...
+  标题  480P  852x480
+Detected ccvp backend: http://192.168.1.10:8080
+Requesting job: 64x36 @20fps jpg
+Job 68eee8001
+Ready: 47/100 frames
+Stream base: http://192.168.1.10:8080/stream/68eee8001
+```
+
+没有 `-server` 时只解析不播放（因为没有后端可以转码）。
+
+**为什么必须经过后端**：B 站 dash 是 H.264（`avc1`）或 HEVC（`hev1`）+ AAC，
+CC 没有任何视频解码器。实测 GOP 结构是 IDR 间隔 125 帧，帧间强依赖，
+不可能在 CC 的 Lua 里实时解码。
+
+离线路径同样可用：
+
+```bash
+python tools/pack.py "https://www.bilibili.com/video/BV1xx411c7mD" -o out --format jpg
+python tools/serve.py out --port 8080
+# CC 里：
+play http://192.168.1.10:8080/
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `--page` | 分 P 序号（默认 1） |
+| `--prefer-height` | 优先清晰度高度（默认 360，未登录通常最高 480） |
 
 ---
 
@@ -279,10 +377,10 @@ tools/
   serve.py         严格 Range 静态服务器
   gen_manifest.py  扫描 src/ 生成 files.json
 tests/
-  run_lua_tests.lua      模块单测（60 项）
-  run_play_test.lua      play.lua 全流程（28 项）
+  run_lua_tests.lua      模块单测（80 项）
+  run_play_test.lua      play.lua 全流程（37 项）
   run_bili_test.lua      B 站解析（56 项）
-  run_installer_test.lua 安装器（39 项）
+  run_installer_test.lua 安装器 + 镜像源（55 项）
   mock_cc.lua            模拟 http/fs/peripheral/dfpwm/定时器
   e2e.py                 端到端（打包 + 服务 + 模拟 CC 取数，51 项）
   installer_e2e.py       清单与真实文件一致性（18 项）
@@ -295,10 +393,10 @@ docs/
 ## 测试
 
 ```bash
-lua tests/run_lua_tests.lua         # 60 项，模块级
-lua tests/run_play_test.lua         # 28 项，play.lua 全流程
+lua tests/run_lua_tests.lua         # 80 项，模块级
+lua tests/run_play_test.lua         # 37 项，play.lua 全流程
 lua tests/run_bili_test.lua         # 56 项，B 站解析
-lua tests/run_installer_test.lua    # 39 项，安装器
+lua tests/run_installer_test.lua    # 55 项，安装器 + 镜像
 python tests/e2e.py                 # 51 项，真实 HTTP + 真实 ffmpeg
 python tests/installer_e2e.py       # 18 项，清单一致性
 ```
