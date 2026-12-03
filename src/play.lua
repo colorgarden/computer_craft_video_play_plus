@@ -1,0 +1,808 @@
+--[[- play.lua —— ComputerCraft 视频播放器（纯 CC 端 · HTTP Range 取帧与音频）
+
+与上游 computer_craft_video_play 的关系
+--------------------------------------
+**行为完全保留，只换数据通道。**
+
+上游：play.lua 把视频 URL 发给 Python 后端 -> 后端 yt-dlp 下载 + ffmpeg 拆帧 ->
+      前端轮询任务 -> 按 10 帧一包 `GET /api/framepack` 取 FramePack ->
+      整条音轨交给 speakerlib -> tm_gpu 解码渲染。
+
+本版：**没有任何后端**。视频被离线打包成静态文件（tools/pack.py），CC 自己用
+      标准 HTTP Range 按需取字节：
+          * 索引   GET frames.idx   Range: bytes=(first-1)*12 ..
+          * 帧数据 GET frames.pak   Range: bytes=<offset> ..
+          * 音频   GET audio.dfpwm  Range: bytes=t*6000 ..
+      解码与渲染仍是 tm_gpu + speakerlib，行为、参数、调试输出、预缓存策略、
+      10 帧一批、边播边缓冲、追帧同步、错误日志、结尾 ID 提示全部一致。
+
+为什么必须逐帧取
+----------------
+CC 的 Lua 没有 H.264/VP9 解码器，也没有 ffmpeg，所以「转码」只能在打包阶段
+完成。运行时 CC 只做三件它真能做的事：
+    1. HTTP Range 取字节        （rangehttp.lua，超 16MiB 回退 cc_big_http）
+    2. PNG 交给 tm_gpu 解码      （Tom's Peripherals 的 STBImage）
+    3. DFPWM 交给 speaker 播放   （cc.audio.dfpwm / speakerlib）
+
+静态资源布局（tools/pack.py 产出）
+----------------------------------
+    manifest.json        元信息（fps / 尺寸 / 帧数 / 音轨）
+    frames.idx           每帧 12 字节，大端 offset u64 + length u32
+    frames.pak           帧连续流（JPEG 或 PNG，由 manifest.format 决定）
+    audio.dfpwm          DFPWM 混音轨（48000Hz 单声道，6000 字节/秒）
+    audio_left.dfpwm     左声道
+    audio_right.dfpwm    右声道
+
+图形后端（自动探测）
+--------------------
+    DirectGPU   JPEG 在 Java 侧原生解码，Lua 只传二进制 → 首选
+    tm_gpu      PNG 需要 Lua 展开成数字表，每帧有装箱成本 → 回退
+
+支持库（首次运行自动下载，与上游一致）
+--------------------------------------
+    speakerlib.lua    https://git.liulikeji.cn/xingluo/cc_speakerlib/raw/branch/main/speakerlib.lua
+    cc_big_http.lua   https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua
+
+用法（与上游一致，只多了 -audio / -backend / -t）
+-------------------------------------------------
+    play <base_url 或 manifest.json> [options]
+
+    play https://example.com/demo/
+    play https://example.com/demo/ -debug
+    play https://example.com/demo/ -t 30 -res 1
+
+Options:
+    -debug          调试信息（帧进度 / FPS / 渲染耗时 / 分辨率 / ID）
+    -backend <kind> directgpu（默认）| tmgpu
+    -res <N>        DirectGPU 分辨率倍率（0=自动）
+    -auto           按 640x360 目标自动选 GPU Size（tm_gpu）
+    -h / -high      rgb24 高彩模式（tm_gpu，默认 pal8）
+    -size <N>       GPU Size，16-64（tm_gpu）
+    -gpu <id>       指定外设
+    -t <sec>        从第 N 秒开始
+    -audio <mode>   speakerlib（默认）| range | off
+    -loop           循环
+    -help           帮助
+]]
+
+local VERSION = "2.0.0"
+local mypath = "/" .. fs.getDir(shell.getRunningProgram())
+package.path = mypath .. "/?.lua;" .. package.path
+
+-- ---------------------------------------------------------------------
+-- 支持库与模块
+-- ---------------------------------------------------------------------
+local SUPPORT_LIBS = {
+    {
+        name = "speakerlib",
+        url = "https://git.liulikeji.cn/xingluo/cc_speakerlib/raw/branch/main/speakerlib.lua",
+    },
+    {
+        name = "cc_big_http",
+        url = "https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua",
+    },
+}
+
+local MODULES = { "util", "rangehttp", "framesource", "audiosource", "renderer" }
+
+local function file_exists(p)
+    return fs.exists(p) and not fs.isDir(p)
+end
+
+local function ensure_file(name, url)
+    local path = mypath .. "/" .. name .. ".lua"
+    if file_exists(path) then return true end
+    if not url then return false end
+    print(("[setup] 下载 %s.lua"):format(name))
+    local ok = shell.run("wget", url, path)
+    return ok and file_exists(path)
+end
+
+local missing_self = {}
+for _, lib in ipairs(SUPPORT_LIBS) do
+    ensure_file(lib.name, lib.url)   -- 失败不致命，后续会回退
+end
+for _, name in ipairs(MODULES) do
+    if not file_exists(mypath .. "/" .. name .. ".lua") then
+        missing_self[#missing_self + 1] = name
+    end
+end
+if #missing_self > 0 then
+    error(("缺少模块: %s\n请把它们放到 %s"):format(table.concat(missing_self, ", "), mypath), 0)
+end
+
+local util = require("util")
+local rangehttp = require("rangehttp")
+local framesource = require("framesource")
+local audiosource = require("audiosource")
+local renderer = require("renderer")
+
+-- ---------------------------------------------------------------------
+-- 参数（保持上游命名与默认值）
+-- ---------------------------------------------------------------------
+local HELP = [[
+Usage: play <base_url or manifest.json or bilibili_url> [options]
+
+  base_url   包含 manifest.json / frames.idx / frames.pak / audio*.dfpwm 的目录
+
+Options:
+  -debug           Enable debug mode with performance metrics
+  -backend <kind>  directgpu (default) | tmgpu
+  -res <N>         DirectGPU resolution multiplier (0=auto)
+  -auto            Automatically adjust resolution for best quality
+  -h/-high         Use high color mode (rgb24) instead of palette (pal8)
+  -size <N>        Set GPU size to NxN (16-64)   [tm_gpu only]
+  -gpu <id>        Specify GPU peripheral ID to use
+  -t <sec>         Start from N seconds
+  -page <N>        Bilibili part number
+  -height <N>      Bilibili preferred quality height
+  -audio <mode>    speakerlib (default) | range | off
+  -loop            Loop playback
+  -help            Show this help
+]]
+
+local opts = {
+    base = nil,
+    debug = false,
+    auto = false,
+    pix_fmt = "pal8",
+    size = 64,
+    gpu_id = nil,
+    start = 0,
+    audio_mode = "speakerlib",
+    loop = false,
+    timeout = 20,
+    backend = nil,
+    resolution = nil,
+    page = 1,
+    prefer_height = 360,
+}
+
+do
+    local argv = { ... }
+    local i = 1
+    while i <= #argv do
+        local a = argv[i]
+        local nxt = argv[i + 1]
+        if a == "-debug" then
+            opts.debug = true
+        elseif a == "-auto" then
+            opts.auto = true
+        elseif a == "-h" or a == "-high" then
+            opts.pix_fmt = "rgb24"
+        elseif a == "-size" and nxt then
+            local n = tonumber(nxt)
+            if not n or n < 16 or n > 64 then
+                error("Invalid gpu_Size value. Must be a number between 16 and 64.", 0)
+            end
+            opts.size = math.floor(n)
+            i = i + 1
+        elseif a == "-gpu" and nxt then
+            opts.gpu_id = nxt
+            i = i + 1
+        elseif a == "-backend" and nxt then
+            if nxt ~= "directgpu" and nxt ~= "tmgpu" then
+                error("-backend must be directgpu / tmgpu", 0)
+            end
+            opts.backend = nxt
+            i = i + 1
+        elseif a == "-res" and nxt then
+            opts.resolution = tonumber(nxt)
+            i = i + 1
+        elseif a == "-t" and nxt then
+            opts.start = math.max(0, tonumber(nxt) or 0)
+            i = i + 1
+        elseif a == "-audio" and nxt then
+            if nxt ~= "speakerlib" and nxt ~= "range" and nxt ~= "off" then
+                error("-audio must be speakerlib / range / off", 0)
+            end
+            opts.audio_mode = nxt
+            i = i + 1
+        elseif a == "-loop" then
+            opts.loop = true
+        elseif a == "-page" and nxt then
+            opts.page = math.max(1, tonumber(nxt) or 1)
+            i = i + 1
+        elseif a == "-height" and nxt then
+            opts.prefer_height = math.max(144, tonumber(nxt) or 360)
+            i = i + 1
+        elseif a == "-help" then
+            print(HELP)
+            error("Help requested", 0)
+        elseif a:sub(1, 1) ~= "-" and not opts.base then
+            opts.base = a
+        end
+        i = i + 1
+    end
+end
+
+if not opts.base then
+    print(HELP)
+    return
+end
+
+-- ---------------------------------------------------------------------
+-- 输入判定：B 站地址 -> 先解析直链，再走 Range 播放
+-- ---------------------------------------------------------------------
+-- 上游 GMapiServer 支持 video_bv；这里把 B 站解析直接搬到 CC 端，
+-- 由 bilibili.lua 完成（移植自 yt-dlp 的 wbi 签名与 playurl 调用）。
+local bili_stream = nil
+
+do
+    local ok_bili, bili = pcall(require, "bilibili")
+    if ok_bili and bili then
+        local parsed = bili.parse_url(opts.base)
+        if parsed then
+            print("Detected Bilibili URL: " .. opts.base)
+            print("Resolving direct stream URLs (wbi signed)...")
+
+            local stream, err = bili.resolve(opts.base, {
+                page = opts.page or 1,
+                prefer_height = opts.prefer_height or 360,
+                timeout = 20,
+            })
+            if not stream then
+                print("Bilibili resolve failed: " .. tostring(err))
+                print("Falling back to treating input as a static base URL.")
+            else
+                bili_stream = stream
+                print(("  %s  %s  %s"):format(
+                    tostring(stream.title or "?"),
+                    tostring(stream.quality_name or stream.quality or "?"),
+                    stream.height and (tostring(stream.width) .. "x" .. tostring(stream.height)) or ""))
+                print(("  video: %s"):format(tostring(stream.video_url):sub(1, 72) .. "..."))
+                if stream.audio_url then
+                    print(("  audio: %s"):format(tostring(stream.audio_url):sub(1, 72) .. "..."))
+                end
+            end
+        end
+    end
+end
+
+local base = opts.base
+if base:match("manifest%.json$") then
+    base = base:gsub("manifest%.json$", "")
+end
+if base:sub(-1) == "/" then base = base:sub(1, -2) end
+
+-- ---------------------------------------------------------------------
+-- LOGO（上游资源，行为一致）
+-- ---------------------------------------------------------------------
+if file_exists(mypath .. "/logo.lua") then
+    pcall(shell.run, mypath .. "/logo.lua")
+end
+
+-- ---------------------------------------------------------------------
+-- manifest
+-- ---------------------------------------------------------------------
+local function fetch_json(url)
+    local handle, err = http.get(url, { ["Accept"] = "application/json" }, false)
+    if not handle then return nil, err or "无法连接" end
+    local body = handle.readAll()
+    handle.close()
+    if not body or #body == 0 then return nil, "响应为空" end
+    local ok, data = pcall(textutils.unserializeJSON, body)
+    if not ok or type(data) ~= "table" then return nil, "JSON 解析失败" end
+    return data
+end
+
+term.clear()
+term.setCursorPos(1, 1)
+
+local manifest, merr = fetch_json(base .. "/manifest.json")
+if not manifest then
+    print("Failed to read manifest: " .. tostring(merr))
+    print("Make sure manifest.json exists (generated by tools/pack.py)")
+    return
+end
+
+local fps = tonumber(manifest.fps) or 20
+local frame_w = tonumber(manifest.width) or 64
+local frame_h = tonumber(manifest.height) or 36
+local total_frames = tonumber(manifest.frames) or 0
+local duration = tonumber(manifest.duration) or (total_frames / fps)
+
+-- 上游把 pix_fmt 作为请求参数发给后端；这里它已在打包时固化，只能校验
+local packed_fmt = tostring(manifest.pix_fmt or "pal8")
+local frame_format = tostring(manifest.format or "png")
+
+print(("Video: %s  %dx%d @%dfps  %d frames / %s  (%s)")
+    :format(tostring(manifest.name or "?"), frame_w, frame_h, fps, total_frames,
+        util.hms(duration), frame_format))
+
+-- ---------------------------------------------------------------------
+-- 图形后端（DirectGPU 优先，回退 tm_gpu）
+-- ---------------------------------------------------------------------
+-- DirectGPU 把 JPEG 解码放在 Java 侧，Lua 只传二进制，是视频场景的首选；
+-- tm_gpu 需要 Lua 把 PNG 字节展开成数字表，每帧都有装箱成本。
+local rend, backend_kind, backend_err = renderer.detect({
+    debug = opts.debug,
+    prefer = opts.backend or "directgpu",
+    gpu_size = opts.auto and nil or opts.size,
+    resolution = opts.resolution,
+})
+if not rend then
+    print("No supported graphics peripheral.")
+    print(tostring(backend_err))
+    return
+end
+print(("Backend: %s  %dx%d"):format(backend_kind, rend.width, rend.height))
+
+-- 后端与打包格式必须匹配，否则每帧都会解码失败
+local need_fmt = renderer.expected_format(backend_kind)
+if frame_format ~= need_fmt then
+    print(("[W] pack format is '%s' but %s wants '%s'")
+        :format(frame_format, backend_kind, need_fmt))
+    if backend_kind == "directgpu" then
+        print("    DirectGPU can still decode PNG, but JPEG is far cheaper.")
+        print("    re-pack with: pack.py --format jpg")
+    else
+        print("    re-pack with: pack.py --format png")
+    end
+end
+
+local gpu = rend.gpu
+local gpu_w, gpu_h = rend.width, rend.height
+local Size = rend.size or 0
+
+if frame_w ~= gpu_w or frame_h ~= gpu_h then
+    print(("[W] frame %dx%d != display %dx%d, image will be scaled")
+        :format(frame_w, frame_h, gpu_w, gpu_h))
+end
+
+-- ---------------------------------------------------------------------
+-- 扬声器分组（沿用上游 speaker_groups.cfg 语义）
+-- ---------------------------------------------------------------------
+local function load_speakers()
+    local groups = { main = {}, left = {}, right = {} }
+    local names = { main = {}, left = {}, right = {} }
+
+    local cfg = mypath .. "/speaker_groups.cfg"
+    if fs.exists(cfg) then
+        local fh = fs.open(cfg, "r")
+        local raw = fh and fh.readAll() or ""
+        if fh then fh.close() end
+        local ok, data = pcall(textutils.unserialize, raw)
+        if ok and type(data) == "table" then
+            for _, g in ipairs({ "main", "left", "right" }) do
+                for _, name in ipairs(data[g] or {}) do
+                    local p = peripheral.wrap(name)
+                    if p then
+                        groups[g][#groups[g] + 1] = p
+                        names[g][#names[g] + 1] = name
+                    end
+                end
+            end
+        end
+    end
+
+    if #groups.main == 0 and #groups.left == 0 and #groups.right == 0 then
+        for _, name in ipairs(peripheral.getNames()) do
+            if peripheral.getType(name) == "speaker" then
+                local p = peripheral.wrap(name)
+                if p then
+                    groups.main[#groups.main + 1] = p
+                    names.main[#names.main + 1] = name
+                end
+            end
+        end
+    end
+    return groups, names
+end
+
+local speakers, speaker_names = load_speakers()
+local speaker_count = #speakers.main + #speakers.left + #speakers.right
+
+-- ---------------------------------------------------------------------
+-- 帧源（Range）
+-- ---------------------------------------------------------------------
+-- 上游：每批 10 帧、预缓存 20 秒
+local BATCH_SIZE = 10
+local PRECACHE_SECONDS = 20
+local CACHE_WINDOW_SECONDS = 20
+
+local fsrc = framesource.new({
+    base = base,
+    name = manifest.frames_file or "frames",
+    timeout = opts.timeout,
+    cache_frames = math.max(64, fps * CACHE_WINDOW_SECONDS + BATCH_SIZE * 2),
+    format = frame_format,
+})
+
+local ready, rerr = fsrc:refresh()
+if not ready then
+    print("Failed to read frame index: " .. tostring(rerr))
+    return
+end
+print(("Index ready: %d frames"):format(ready))
+if ready <= 0 then
+    print("Frame index is empty, check frames.idx")
+    return
+end
+if total_frames > ready then
+    print(("[W] manifest %d > index %d, truncated"):format(total_frames, ready))
+    total_frames = ready
+elseif total_frames <= 0 then
+    total_frames = ready
+end
+
+-- ---------------------------------------------------------------------
+-- 音频
+-- ---------------------------------------------------------------------
+local audio_engine = nil
+local speakerlib_id = nil
+local audio_player = nil
+local audio_bps = audiosource.BYTES_PER_SECOND
+local audio_total = nil
+local audio_cfg = manifest.audio
+
+if opts.audio_mode ~= "off" and speaker_count > 0 and audio_cfg then
+    local tracks = audio_cfg.tracks or {}
+    audio_bps = tonumber(audio_cfg.bytes_per_second) or audiosource.BYTES_PER_SECOND
+    local main_fname = tracks.mix or tracks.left or "audio.dfpwm"
+
+    if opts.audio_mode == "speakerlib" and file_exists(mypath .. "/speakerlib.lua") then
+        audio_engine = "speakerlib"
+    else
+        if opts.audio_mode == "speakerlib" then
+            print("[W] speakerlib missing, fallback to range mode")
+        end
+        audio_engine = "range"
+    end
+
+    if audio_engine == "range" then
+        local built = {}
+        for group, fname in pairs(tracks) do
+            built[group] = audiosource.track({
+                url = base .. "/" .. fname,
+                bytes_per_second = audio_bps,
+                timeout = opts.timeout,
+            })
+        end
+        audio_player = audiosource.player({
+            tracks = built,
+            speakers = speakers,
+            window_seconds = 2,
+            start_time = opts.start,
+            debug = opts.debug,
+        })
+        if not audio_player:has_audio() then
+            audio_player = nil
+            audio_engine = nil
+        end
+    end
+
+    local probe = audiosource.track({
+        url = base .. "/" .. main_fname,
+        bytes_per_second = audio_bps,
+        timeout = opts.timeout,
+    })
+    local sz = probe:probe()
+    if sz then
+        audio_total = sz / audio_bps
+        print(("Audio: %s / %s (%s)"):format(util.human(sz), util.hms(audio_total), audio_engine))
+    end
+elseif opts.audio_mode ~= "off" and not audio_cfg then
+    print("No audio track in this video")
+elseif opts.audio_mode ~= "off" then
+    print("No speakers, playing muted")
+end
+
+-- ---------------------------------------------------------------------
+-- speakerlib 启动（与上游一致：独立 tab + 事件握手）
+-- ---------------------------------------------------------------------
+local function launch_speakerlib()
+    if audio_engine ~= "speakerlib" then return true end
+    local tracks = audio_cfg.tracks or {}
+    local main_url = base .. "/" .. (tracks.mix or tracks.left or "audio.dfpwm")
+    speakerlib_id = "ccvp_" .. tostring(os.epoch and os.epoch("utc") or os.time())
+
+    local argv = {
+        mypath .. "/speakerlib.lua",
+        main_url,
+        "-noui",
+        "-pause",
+        "-id", speakerlib_id,
+    }
+    if tracks.left then
+        argv[#argv + 1] = "-lefturl"
+        argv[#argv + 1] = base .. "/" .. tracks.left
+    end
+    if tracks.right then
+        argv[#argv + 1] = "-righturl"
+        argv[#argv + 1] = base .. "/" .. tracks.right
+    end
+
+    local ok, tab = pcall(shell.openTab, util.unpack(argv))
+    if not ok or not tab then
+        print("[W] speakerlib launch failed: " .. tostring(tab))
+        return false
+    end
+
+    local here = multishell.getCurrent()
+    multishell.setFocus(tab)
+    multishell.setFocus(here)
+    return true
+end
+
+local function wait_speakerlib_ready(timeout)
+    if audio_engine ~= "speakerlib" then return true end
+    local timer = os.startTimer(timeout or 60)
+    while true do
+        local ev, a = os.pullEvent()
+        if ev == "speakerlib_ready" and a == speakerlib_id then
+            os.cancelTimer(timer)
+            return true
+        elseif ev == "timer" and a == timer then
+            return false
+        elseif ev == "terminate" then
+            error("terminated", 0)
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------
+-- 预缓存（上游：最多前 20 秒 = fps*20 帧，10 帧一批，并发下载）
+-- ---------------------------------------------------------------------
+local start_frame = util.timeToFrame(opts.start, fps)
+if start_frame > total_frames then start_frame = 1 end
+
+local precache_frames = math.min(total_frames - start_frame + 1, fps * PRECACHE_SECONDS)
+local batches = {}
+for first = start_frame, start_frame + precache_frames - 1, BATCH_SIZE do
+    batches[#batches + 1] = { first = first, count = math.min(BATCH_SIZE, start_frame + precache_frames - first) }
+end
+
+print(("Pre-caching first %d frames (%d batches)..."):format(precache_frames, #batches))
+local t_pre = os.clock()
+local pre_fail = 0
+
+-- 上游用 parallel.waitForAll 并发下载；这里保持并发，但受 CC 16 个并发请求限制
+local tasks = {}
+for _, batch in ipairs(batches) do
+    tasks[#tasks + 1] = function()
+        local frames, covered, err = fsrc:fetch(batch.first, batch.count)
+        if not frames then
+            pre_fail = pre_fail + 1
+            if opts.debug then print("[E] " .. batch.first .. " " .. tostring(err)) end
+        end
+    end
+end
+if #tasks > 0 then
+    parallel.waitForAll(util.unpack(tasks))
+end
+print(("Initial caching completed in %.2fs%s")
+    :format(os.clock() - t_pre, pre_fail > 0 and (" (" .. pre_fail .. " failed)") or ""))
+
+-- ---------------------------------------------------------------------
+-- 状态
+-- ---------------------------------------------------------------------
+local state = {
+    frame = start_frame,
+    running = true,
+    stop_reason = nil,
+    drawn = 0,
+    skipped = 0,
+    decode_fail = 0,
+    draw_ms_sum = 0,
+    draw_ms_max = 0,
+    draw_samples = 0,
+    fps_display = 0,
+    latency_display = 0,
+    last_stat = os.clock(),
+    nil_count = 0,
+}
+
+local t_start = os.clock()
+
+local function video_clock()
+    if audio_engine == "range" and audio_player then
+        return audio_player:clock()
+    end
+    return opts.start + (os.clock() - t_start)
+end
+
+-- ---------------------------------------------------------------------
+-- 渲染协程（上游的追帧逻辑 + 定时器节拍）
+-- ---------------------------------------------------------------------
+local function renderVideo()
+    local frame_delay = 1 / fps
+    local timer_id = nil
+
+    while state.running do
+        local target = util.timeToFrame(video_clock(), fps)
+        if target > total_frames then
+            state.running = false
+            state.stop_reason = "finished"
+            break
+        end
+        if target < 1 then target = 1 end
+
+        if target > state.frame + 3 then
+            state.skipped = state.skipped + (target - state.frame)
+            state.frame = target
+        end
+
+        local frame_data = fsrc.cache[state.frame]
+        if frame_data then
+            local t0 = os.clock()
+            local ok, err = rend:present(frame_data)
+            local dt = os.clock() - t0
+            fsrc.cache[state.frame] = nil
+
+            if ok then
+                state.drawn = state.drawn + 1
+                state.draw_ms_sum = state.draw_ms_sum + dt * 1000
+                state.draw_samples = state.draw_samples + 1
+                if dt * 1000 > state.draw_ms_max then state.draw_ms_max = dt * 1000 end
+                state.nil_count = 0
+            else
+                state.decode_fail = state.decode_fail + 1
+                if opts.debug then print("Decode failed frame " .. state.frame .. ": " .. tostring(err)) end
+            end
+
+            -- 与上游一致：每帧起一个定时器作为节拍，同时把执行权让给其它协程
+            if timer_id then
+                repeat
+                    local ev, id = os.pullEvent("timer")
+                until id == timer_id or not state.running
+            end
+            timer_id = os.startTimer(frame_delay)
+        else
+            state.skipped = state.skipped + 1
+            state.nil_count = state.nil_count + 1
+            if state.nil_count >= 5 then
+                state.running = false
+                state.stop_reason = "starvation"
+                break
+            end
+            sleep(0.5)
+            timer_id = os.startTimer(frame_delay)
+        end
+
+        if state.frame >= total_frames then
+            state.running = false
+            state.stop_reason = "finished"
+            break
+        end
+        state.frame = state.frame + 1
+    end
+end
+
+-- ---------------------------------------------------------------------
+-- 缓存协程（上游的 cacheAhead：保持当前帧后 20 秒的窗口）
+-- ---------------------------------------------------------------------
+local function cacheAhead()
+    local window_frames = fps * CACHE_WINDOW_SECONDS
+    while state.running do
+        local cursor = state.frame
+        local limit = math.min(state.frame + window_frames - 1, total_frames)
+        local got = 0
+        while cursor <= limit and state.running do
+            if fsrc.cache[cursor] then
+                cursor = cursor + 1
+            else
+                local n = math.min(BATCH_SIZE, limit - cursor + 1)
+                local frames, covered, err = fsrc:fetch(cursor, n)
+                if not frames then
+                    if opts.debug then print("[E] " .. cursor .. " " .. tostring(err)) end
+                    sleep(0.3)
+                    break
+                end
+                got = got + covered
+                cursor = cursor + covered
+            end
+        end
+        if got == 0 then sleep(0.1) end
+    end
+end
+
+local function audioLoop()
+    if audio_engine ~= "range" or not audio_player then
+        while state.running do sleep(1) end
+        return
+    end
+    audio_player:run()
+end
+
+-- ---------------------------------------------------------------------
+-- HUD（上游 debug 格式：帧进度 | 平均FPS | 最低FPS | 分辨率 | ID）
+-- ---------------------------------------------------------------------
+local function hudLoop()
+    while state.running do
+        local now = os.clock()
+        local dt = now - state.last_stat
+        if dt >= 1.0 then
+            state.fps_display = state.drawn / dt
+            state.latency_display = state.draw_samples > 0
+                and (state.draw_ms_sum / state.draw_samples) or 0
+            state.drawn = 0
+            state.draw_ms_sum = 0
+            state.draw_samples = 0
+            state.last_stat = now
+        end
+
+        local buffered = 0
+        for _ in pairs(fsrc.cache) do buffered = buffered + 1 end
+
+        if opts.debug then
+            -- DirectGPU 的 drawText 是 (id, text, x, y, r,g,b)
+            -- tm_gpu 的是 (x, y, text, colour)，renderer 已统一
+            rend:text(1, 1, ("%d/%d A:%d(%dms) B:%d S:%d")
+                :format(state.frame, total_frames,
+                    math.floor(state.fps_display),
+                    math.floor(state.latency_display),
+                    buffered, state.skipped))
+            rend:text(1, 12, ("t=%s/%s %dx%d")
+                :format(util.hms(video_clock()), util.hms(duration), frame_w, frame_h))
+            if backend_kind == "tm_gpu" then
+                pcall(function() gpu.sync() end)
+            else
+                pcall(function() gpu.updateDisplay(rend.display_id) end)
+            end
+            sleep(0.5)
+        else
+            -- 上游非 debug 也在左上角画 ID
+            rend:text(2, 2, tostring(manifest.name or "ccvp"))
+            sleep(1)
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------
+-- 启动
+-- ---------------------------------------------------------------------
+if audio_engine == "speakerlib" then
+    if not launch_speakerlib() then
+        audio_engine = nil
+    else
+        if not wait_speakerlib_ready(60) then
+            print("[W] speakerlib not ready, continuing muted")
+        else
+            os.queueEvent("speakerlib_resume", speakerlib_id)
+        end
+    end
+end
+
+print("Starting playback (FPS: " .. fps .. ")")
+
+local ok, err = pcall(function()
+    parallel.waitForAny(renderVideo, cacheAhead, audioLoop, hudLoop)
+end)
+
+state.running = false
+if audio_player then audio_player:stop() end
+if speakerlib_id then os.queueEvent("speakerlib_stop", speakerlib_id) end
+
+local elapsed = os.clock() - t_start
+
+print("")
+if not ok then
+    print("Interrupted: " .. tostring(err))
+elseif state.stop_reason == "starvation" then
+    print("No available video data.")
+    print("Network too slow or frame size too large, try a smaller -size.")
+else
+    print("Playback finished")
+end
+
+print("Play_Time: " .. util.hms(elapsed))
+print(("Drawn: %d  Skipped: %d  DecodeFail: %d")
+    :format(state.drawn, state.skipped, state.decode_fail))
+if state.draw_ms_max > 0 then
+    print(("Draw peak: %.1f ms"):format(state.draw_ms_max))
+end
+print(("Range: index %d req / frames %d req / %s")
+    :format(fsrc.stats.idx, fsrc.stats.pak, util.human(fsrc.stats.bytes)))
+if audio_player and audio_player.active.mix then
+    local s = audio_player.active.mix.stats
+    print(("Audio Range: %d req / %s"):format(s.requests, util.human(s.bytes)))
+end
+print("The name for playing this video is " .. tostring(manifest.name or "?"))
+print('You can replay with: "play ' .. base .. '"')
+
+if opts.loop then
+    print("Looping in 2s...")
+    sleep(2)
+    shell.run(shell.getRunningProgram(), util.unpack({ ... }))
+end

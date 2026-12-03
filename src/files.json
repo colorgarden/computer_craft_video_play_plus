@@ -1,0 +1,65 @@
+{
+  "name": "computer_craft_video_play_plus",
+  "version": "2.0.0",
+  "base": "https://raw.githubusercontent.com/colorgarden/computer_craft_video_play_plus/main/src",
+  "entry": "play.lua",
+  "files": [
+    {
+      "path": "audiosource.lua",
+      "size": 8325,
+      "sha1": "75cbbeea2271d875fa2f0efe6703fdcf21210a33"
+    },
+    {
+      "path": "bilibili.lua",
+      "size": 23718,
+      "sha1": "19275204a1e338968f8955ab85450a7a39c2eae0"
+    },
+    {
+      "path": "framesource.lua",
+      "size": 7894,
+      "sha1": "aa7783f9a4edb8dcf6aaa794478c3fabcf95136b"
+    },
+    {
+      "path": "logo.lua",
+      "size": 10185,
+      "sha1": "ef7dc0b0af2cded6876f01a8170d44b3248abad8"
+    },
+    {
+      "path": "md5.lua",
+      "size": 4393,
+      "sha1": "444585c023164e09bba0c701665575dbb83b5f13"
+    },
+    {
+      "path": "play.lua",
+      "size": 29366,
+      "sha1": "ed2ccc7ffe84c74ecb0e546d9b2006e57de56b15"
+    },
+    {
+      "path": "rangehttp.lua",
+      "size": 8112,
+      "sha1": "b211309f54ad5740b8538f206b690e84f920e340"
+    },
+    {
+      "path": "renderer.lua",
+      "size": 8865,
+      "sha1": "bdbc7abbcad0dc3108f60ac3d293d4b5c5abee38"
+    },
+    {
+      "path": "util.lua",
+      "size": 2574,
+      "sha1": "1501f5bd7dc4d62606b69ad4608672967f06595b"
+    }
+  ],
+  "dirs": [],
+  "support": [
+    {
+      "path": "speakerlib.lua",
+      "url": "https://git.liulikeji.cn/xingluo/cc_speakerlib/raw/branch/main/speakerlib.lua"
+    },
+    {
+      "path": "cc_big_http.lua",
+      "url": "https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua"
+    }
+  ],
+  "total_bytes": 103432
+}

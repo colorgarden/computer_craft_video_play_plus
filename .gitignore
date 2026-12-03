@@ -1,0 +1,8 @@
+data/
+_t/
+_ref/
+_scratch/
+__pycache__/
+*.pyc
+*.part
+out/

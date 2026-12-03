@@ -1,0 +1,456 @@
+--[[- tests/run_play_test.lua —— 跑通 play.lua 的完整启动路径
+
+在 mock CC 环境里执行 play.lua，验证：
+  * manifest 解析
+  * 参数解析（-debug / -size / -t / -audio）
+  * 预缓存（10 帧一批）
+  * 渲染协程推进帧号
+  * 音频窗口与主时钟
+  * 收尾统计
+
+运行： lua tests/run_play_test.lua
+]]
+
+package.path = "./src/?.lua;./tests/?.lua;" .. package.path
+
+local mock = require("mock_cc")
+
+local pass, fail = 0, 0
+local function check(name, cond, detail)
+    if cond then
+        pass = pass + 1
+        print(("  [ok] %s"):format(name))
+    else
+        fail = fail + 1
+        print(("  [FAIL] %s :: %s"):format(name, tostring(detail or "")))
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- 构造打包产物
+-- ----------------------------------------------------------------------
+local function u32be(n)
+    return string.char(
+        math.floor(n / 16777216) % 256,
+        math.floor(n / 65536) % 256,
+        math.floor(n / 256) % 256,
+        n % 256)
+end
+
+local function u64be(n)
+    return u32be(math.floor(n / 4294967296)) .. u32be(n % 4294967296)
+end
+
+local FRAMES = 60
+local FPS = 20
+local BASE = "http://test.local/demo"
+
+local function build()
+    mock.reset()
+    local pngs, pak, idx = {}, {}, {}
+    local offset = 0
+    for i = 1, FRAMES do
+        local png = "\137PNG\r\n\26\n" .. ("frame%04d"):format(i) .. string.rep("\0", 30)
+        pngs[i] = png
+        idx[#idx + 1] = u64be(offset) .. u32be(#png)
+        pak[#pak + 1] = png
+        offset = offset + #png
+    end
+    mock.add_resource(BASE .. "/frames.idx", table.concat(idx))
+    mock.add_resource(BASE .. "/frames.pak", table.concat(pak))
+
+    local seconds = math.ceil(FRAMES / FPS)
+    local audio = string.rep("\128", seconds * 6000)
+    mock.add_resource(BASE .. "/audio.dfpwm", audio)
+    mock.add_resource(BASE .. "/audio_left.dfpwm", audio)
+    mock.add_resource(BASE .. "/audio_right.dfpwm", audio)
+
+    mock.add_resource(BASE .. "/manifest.json", textutils.serializeJSON({
+        version = 1, name = "demo", fps = FPS, width = 64, height = 36,
+        frames = FRAMES, duration = FRAMES / FPS, frames_file = "frames",
+        format = "png", pix_fmt = "pal8", pak_bytes = #table.concat(pak),
+        audio = {
+            sample_rate = 48000, bytes_per_second = 6000,
+            tracks = {
+                mix = "audio.dfpwm",
+                left = "audio_left.dfpwm",
+                right = "audio_right.dfpwm",
+            },
+        },
+    }))
+    return pngs
+end
+
+-- ----------------------------------------------------------------------
+-- 假 GPU / 扬声器
+-- ----------------------------------------------------------------------
+local gpu_calls = { decoded = 0, drawn = 0, synced = 0, texts = {} }
+
+--- tm_gpu 假实现
+local function make_gpu()
+    return {
+        refreshSize = function() end,
+        setSize = function(n) gpu_calls.size = n end,
+        getSize = function() return 64, 36, 8, 6, gpu_calls.size or 64 end,
+        decodeImage = function(...)
+            gpu_calls.decoded = gpu_calls.decoded + 1
+            gpu_calls.last_argc = select("#", ...)
+            return {
+                ref = function() return "ref" .. gpu_calls.decoded end,
+                free = function() end,
+            }
+        end,
+        drawImage = function(x, y, ref)
+            gpu_calls.drawn = gpu_calls.drawn + 1
+        end,
+        sync = function() gpu_calls.synced = gpu_calls.synced + 1 end,
+        drawText = function(x, y, t, c)
+            gpu_calls.texts[#gpu_calls.texts + 1] = t
+        end,
+        fill = function() end,
+    }
+end
+
+--- DirectGPU 假实现
+local function make_directgpu()
+    return {
+        autoDetectAndCreateDisplay = function() return 1 end,
+        autoDetectAndCreateDisplayWithResolution = function(r)
+            gpu_calls.resolution = r
+            return 1
+        end,
+        getDisplayInfo = function(id)
+            return { id = id, pixelWidth = 64, pixelHeight = 36, resolutionMultiplier = 1 }
+        end,
+        loadJPEGRegion = function(id, data, x, y, w, h)
+            gpu_calls.decoded = gpu_calls.decoded + 1
+            gpu_calls.last_len = #data
+            gpu_calls.region = { x, y, w, h }
+        end,
+        updateDisplay = function() gpu_calls.synced = gpu_calls.synced + 1 end,
+        removeDisplay = function() gpu_calls.removed = true; return true end,
+        drawText = function(id, t, x, y, r, g, b)
+            gpu_calls.texts[#gpu_calls.texts + 1] = t
+        end,
+        clear = function() end,
+    }
+end
+
+local audio_calls = { playAudio = 0 }
+
+local function make_speaker()
+    return {
+        playAudio = function(pcm)
+            audio_calls.playAudio = audio_calls.playAudio + 1
+            audio_calls.last_samples = #pcm
+            return true
+        end,
+    }
+end
+
+-- 时钟：只在 sleep / pullEvent 时前进（模拟真实时间流逝）。
+-- 不能在 os.clock 里自增，否则每次查询都推进时间，播放循环会瞬间跑完。
+local clock_value = 0
+local real_clock = os.clock
+os.clock = function() return clock_value end
+
+local real_sleep = sleep
+sleep = function(sec)
+    clock_value = clock_value + (tonumber(sec) or 0.05)
+    local co, is_main = coroutine.running()
+    if co and not is_main then coroutine.yield() end
+end
+
+-- 定时器：记录每个协程最后一次启动的定时器及其时长。
+-- 每次事件只推进「至多 0.1 秒」，避免 60 秒的超时定时器把时钟直接推到底。
+local timers, timer_seq = {}, 0
+local MAX_ADVANCE = 0.1
+
+os.startTimer = function(sec)
+    timer_seq = timer_seq + 1
+    local co = coroutine.running()
+    timers[co or "main"] = { id = timer_seq, dur = tonumber(sec) or 0 }
+    return timer_seq
+end
+
+os.pullEvent = function(name)
+    local co, is_main = coroutine.running()
+    if co and not is_main then coroutine.yield() end
+    local rec = timers[co or "main"]
+    if rec then
+        clock_value = clock_value + math.min(rec.dur, MAX_ADVANCE)
+    end
+    local id = rec and rec.id or nil
+    if name then return name, id end
+    return "timer", id
+end
+
+-- parallel.waitForAny：轮流跑每个协程，直到全部结束或达到步数上限
+local STEP_LIMIT = 5000
+local step_counter = 0
+parallel.waitForAny = function(...)
+    local cos = {}
+    for _, fn in ipairs({ ... }) do
+        cos[#cos + 1] = coroutine.create(fn)
+    end
+    local alive = #cos
+    while alive > 0 and step_counter < STEP_LIMIT do
+        step_counter = step_counter + 1
+        for i = 1, #cos do
+            local co = cos[i]
+            if co and coroutine.status(co) ~= "dead" then
+                local ok, err = coroutine.resume(co)
+                if not ok then
+                    error(err, 0)
+                end
+                if coroutine.status(co) == "dead" then
+                    cos[i] = nil
+                    alive = alive - 1
+                end
+            end
+        end
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- 环境
+-- ----------------------------------------------------------------------
+local function setup_env(backend)
+    backend = backend or "tmgpu"
+    local gpu = make_gpu()
+    local dgpu = make_directgpu()
+    local speaker = make_speaker()
+
+    peripheral.getNames = function() return { "speaker_0" } end
+    peripheral.getType = function(name)
+        if name == "speaker_0" then return "speaker" end
+        return nil
+    end
+    peripheral.wrap = function(name)
+        if name == "speaker_0" then return speaker end
+        if name == "gpu_0" then return gpu end
+        if name == "dgpu_0" then return dgpu end
+        return nil
+    end
+    peripheral.find = function(kind)
+        if kind == "tm_gpu" and backend == "tmgpu" then return gpu end
+        if kind == "directgpu" and backend == "directgpu" then return dgpu end
+        if kind == "speaker" then return speaker end
+        return nil
+    end
+
+    -- fs：src 目录下的文件都"存在"
+    local existing = {}
+    for _, name in ipairs({ "util", "rangehttp", "framesource", "audiosource",
+                            "renderer", "logo", "speakerlib", "cc_big_http" }) do
+        existing["/test/" .. name .. ".lua"] = true
+    end
+    existing["/test/play.lua"] = true
+
+    fs.exists = function(p) return existing[p] == true end
+    fs.isDir = function() return false end
+    fs.getDir = function() return "test" end
+    fs.open = function() return nil end
+
+    shell.getRunningProgram = function() return "test/play.lua" end
+    shell.run = function() return true end
+    shell.openTab = function() return 2 end
+
+    -- 屏蔽 print 噪音
+    local real_print = print
+    local captured = {}
+    _G.print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
+        captured[#captured + 1] = table.concat(parts, " ")
+    end
+
+    return gpu, speaker, captured, function() _G.print = real_print end
+end
+
+-- ----------------------------------------------------------------------
+-- 跑 play.lua
+-- ----------------------------------------------------------------------
+local function run_play(args, backend)
+    -- 必须先重置 gpu_calls 再建环境：假外设的闭包捕获的是这个表，
+    -- 如果先 setup_env 再替换，闭包仍指向旧表，计数就看不到。
+    gpu_calls = { decoded = 0, drawn = 0, synced = 0, texts = {} }
+    audio_calls = { playAudio = 0 }
+    local gpu, speaker, captured, restore = setup_env(backend)
+    clock_value = 0
+    step_counter = 0
+
+    -- play.lua 用 `local args = {...}` 和 require，需要在同一 chunk 环境里跑
+    local chunk, err = loadfile("src/play.lua")
+    if not chunk then
+        restore()
+        error(err, 0)
+    end
+    local ok, run_err = pcall(chunk, table.unpack(args))
+    restore()
+    return ok, run_err, captured, gpu_calls, audio_calls
+end
+
+-- ======================================================================
+print("\n[1] 正常播放（默认参数）")
+local pngs = build()
+do
+    local ok, err, out, calls, audio = run_play({ BASE })
+    check("play.lua 正常退出", ok, err)
+    check("解析出 60 帧", (table.concat(out, "\n"):find("60 frames") ~= nil))
+    check("预缓存发生", (table.concat(out, "\n"):find("Pre%-caching") ~= nil))
+    check("GPU 至少绘制若干帧", calls.drawn > 0, calls.drawn)
+    check("decodeImage 收到完整字节",
+        calls.last_argc == #pngs[1], calls.last_argc)
+    check("sync 被调用", calls.synced > 0, calls.synced)
+    check("播放结束提示", (table.concat(out, "\n"):find("Playback finished") ~= nil))
+    check("打印可重播命令", (table.concat(out, "\n"):find("play http://test.local/demo") ~= nil))
+end
+
+print("\n[2] -debug")
+do
+    local ok, err, out, calls = run_play({ BASE, "-debug" })
+    check("debug 模式正常", ok, err)
+    local joined = table.concat(calls.texts, "|")
+    check("HUD 显示帧进度", joined:find("%d+/%d+") ~= nil, joined)
+    check("HUD 显示 FPS", joined:find("A:%d") ~= nil, joined)
+    check("HUD 显示时间轴", joined:find("t=") ~= nil, joined)
+end
+
+print("\n[3] -size / -auto")
+do
+    local ok, err, out, calls = run_play({ BASE, "-size", "32" })
+    check("size 生效", ok and gpu_calls.size == 32, gpu_calls.size)
+end
+do
+    local ok, err = run_play({ BASE, "-auto" })
+    check("-auto 不报错", ok, err)
+    check("-auto 选出的 size 在范围内",
+        gpu_calls.size and gpu_calls.size >= 16 and gpu_calls.size <= 64, gpu_calls.size)
+end
+
+print("\n[4] -t 起播偏移")
+do
+    local ok, err, out, calls = run_play({ BASE, "-t", "1" })
+    check("-t 正常", ok, err)
+    check("-t 后仍能绘制", calls.drawn > 0, calls.drawn)
+end
+
+print("\n[5] -audio off（静音）")
+do
+    local ok, err, out, calls, audio = run_play({ BASE, "-audio", "off" })
+    check("静音模式正常", ok, err)
+    check("没有调用扬声器", audio.playAudio == 0, audio.playAudio)
+end
+
+print("\n[6] -audio range（流式音频 + 音频主时钟）")
+do
+    local ok, err, out, calls, audio = run_play({ BASE, "-audio", "range" })
+    check("range 音频模式正常", ok, err)
+    check("调用了扬声器", audio.playAudio > 0, audio.playAudio)
+    check("送出的样本数合理",
+        audio.last_samples and audio.last_samples > 0, audio.last_samples)
+end
+
+print("\n[7] 错误路径")
+do
+    mock.reset()  -- 没有任何资源
+    local ok, err, out = run_play({ BASE })
+    check("缺 manifest 不崩溃", ok, err)
+    check("提示读取失败",
+        (table.concat(out, "\n"):find("Failed to read manifest") ~= nil))
+end
+
+do
+    -- 索引存在但为空
+    mock.reset()
+    mock.add_resource(BASE .. "/manifest.json", textutils.serializeJSON({
+        version = 1, name = "empty", fps = 20, width = 64, height = 36,
+        frames = 0, duration = 0, frames_file = "frames", pix_fmt = "pal8",
+    }))
+    mock.add_resource(BASE .. "/frames.idx", "")
+    mock.add_resource(BASE .. "/frames.pak", "")
+    local ok, err, out = run_play({ BASE })
+    check("空索引不崩溃", ok, err)
+    local joined = table.concat(out, "\n")
+    check("提示索引为空或不可读",
+        joined:find("index is empty") ~= nil or joined:find("Failed to read frame index") ~= nil,
+        joined)
+end
+
+do
+    local ok, err, out = run_play({})
+    check("无参数打印帮助", ok, err)
+    check("帮助含 Usage", (table.concat(out, "\n"):find("Usage:") ~= nil))
+end
+
+print("\n[8] DirectGPU 后端")
+do
+    -- DirectGPU 下帧格式应为 jpg
+    mock.reset()
+    local idx, pak, off = {}, {}, 0
+    for i = 1, FRAMES do
+        local jpeg = "\255\216" .. ("frame%04d"):format(i) .. string.rep("\0", 30) .. "\255\217"
+        idx[#idx + 1] = u64be(off) .. u32be(#jpeg)
+        pak[#pak + 1] = jpeg
+        off = off + #jpeg
+    end
+    mock.add_resource(BASE .. "/frames.idx", table.concat(idx))
+    mock.add_resource(BASE .. "/frames.pak", table.concat(pak))
+    local seconds = math.ceil(FRAMES / FPS)
+    local audio = string.rep("\128", seconds * 6000)
+    mock.add_resource(BASE .. "/audio.dfpwm", audio)
+    mock.add_resource(BASE .. "/audio_left.dfpwm", audio)
+    mock.add_resource(BASE .. "/audio_right.dfpwm", audio)
+    mock.add_resource(BASE .. "/manifest.json", textutils.serializeJSON({
+        version = 1, name = "demo", fps = FPS, width = 64, height = 36,
+        frames = FRAMES, duration = FRAMES / FPS, frames_file = "frames",
+        format = "jpg", pak_bytes = #table.concat(pak),
+        audio = {
+            sample_rate = 48000, bytes_per_second = 6000,
+            tracks = { mix = "audio.dfpwm", left = "audio_left.dfpwm", right = "audio_right.dfpwm" },
+        },
+    }))
+
+    local ok, err, out, calls = run_play({ BASE }, "directgpu")
+    check("DirectGPU 模式正常", ok, err)
+    local joined = table.concat(out, "\n")
+    check("报告后端为 directgpu", joined:find("Backend: directgpu") ~= nil,
+        joined:sub(1, 300))
+    check("loadJPEGRegion 被调用", calls.decoded > 0, calls.decoded)
+    check("updateDisplay 被调用", calls.synced > 0, calls.synced)
+    check("传入完整 JPEG", calls.last_len and calls.last_len > 0, calls.last_len)
+    check("区域尺寸正确", calls.region and calls.region[3] == 64 and calls.region[4] == 36,
+        calls.region and table.concat(calls.region, ","))
+end
+
+print("\n[9] 后端与格式不匹配时告警")
+do
+    -- manifest 说 png，但只有 directgpu
+    mock.reset()
+    local idx, pak, off = {}, {}, 0
+    for i = 1, 20 do
+        local png = "\137PNG\r\n\26\n" .. ("f%04d"):format(i) .. string.rep("\0", 30)
+        idx[#idx + 1] = u64be(off) .. u32be(#png)
+        pak[#pak + 1] = png
+        off = off + #png
+    end
+    mock.add_resource(BASE .. "/frames.idx", table.concat(idx))
+    mock.add_resource(BASE .. "/frames.pak", table.concat(pak))
+    mock.add_resource(BASE .. "/manifest.json", textutils.serializeJSON({
+        version = 1, name = "demo", fps = FPS, width = 64, height = 36,
+        frames = 20, duration = 1, frames_file = "frames", format = "png",
+        pix_fmt = "pal8",
+    }))
+    local ok, err, out = run_play({ BASE }, "directgpu")
+    check("不崩溃", ok, err)
+    local joined = table.concat(out, "\n")
+    check("提示格式不匹配", joined:find("pack format is 'png'") ~= nil, joined:sub(1, 400))
+    check("建议 --format jpg", joined:find("%-%-format jpg") ~= nil)
+end
+
+-- ======================================================================
+os.clock = real_clock
+print("\n" .. string.rep("=", 60))
+print(("通过 %d 项, 失败 %d 项"):format(pass, fail))
+os.exit(fail == 0 and 0 or 1)

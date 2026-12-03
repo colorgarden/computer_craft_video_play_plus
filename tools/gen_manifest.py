@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""gen_manifest.py —— 生成 installer.lua 使用的文件清单
+
+installer.lua 的安装思路是「先取清单，再逐个拉文件」。清单必须在**不依赖
+运行时代码**的前提下就能生成，所以由这个脚本扫描 src/ 目录产出：
+
+    files.json  {
+      "name": "...", "version": "...", "base": "<raw 地址>",
+      "files": [ { "path": "play.lua", "size": 12345, "sha1": "..." }, ... ],
+      "dirs": ["lib"],          # 需要预先创建的目录
+      "entry": "play.lua"
+    }
+
+安装器拿到 files.json 后：
+  1. 创建 dirs 里列出的目录
+  2. 逐个 GET base/path，写入 /path
+  3. 用 size 校验（CC 的 Lua 做 sha1 太慢，size 足够发现截断）
+
+用法：
+    python tools/gen_manifest.py                 # 写入 src/files.json
+    python tools/gen_manifest.py --base https://raw.githubusercontent.com/u/r/main/src
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SRC_DIR = os.path.join(ROOT, "src")
+
+DEFAULT_BASE = (
+    "https://raw.githubusercontent.com/colorgarden/"
+    "computer_craft_video_play_plus/main/src"
+)
+DEFAULT_VERSION = "2.0.0"
+
+# 这些文件由 installer 自己下载，不进清单（避免自举循环）
+SKIP = {"installer.lua", "files.json"}
+
+# 运行时才需要的支持库：installer 会把它们也拉下来
+SUPPORT = [
+    {
+        "path": "speakerlib.lua",
+        "url": "https://git.liulikeji.cn/xingluo/cc_speakerlib/raw/branch/main/speakerlib.lua",
+    },
+    {
+        "path": "cc_big_http.lua",
+        "url": "https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua",
+    },
+]
+
+
+def sha1_of(path: str) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def scan(root: str):
+    files, dirs = [], set()
+    for name in sorted(os.listdir(root)):
+        if name in SKIP:
+            continue
+        full = os.path.join(root, name)
+        if not os.path.isfile(full):
+            continue
+        files.append({
+            "path": name,
+            "size": os.path.getsize(full),
+            "sha1": sha1_of(full),
+        })
+    return files, sorted(dirs)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="生成 installer.lua 的文件清单")
+    ap.add_argument("--base", default=DEFAULT_BASE, help="src 目录的 raw 地址前缀")
+    ap.add_argument("--version", default=DEFAULT_VERSION)
+    ap.add_argument("--out", default=os.path.join(SRC_DIR, "files.json"))
+    ap.add_argument("--name", default="computer_craft_video_play_plus")
+    args = ap.parse_args()
+
+    if not os.path.isdir(SRC_DIR):
+        sys.exit(f"找不到 src 目录: {SRC_DIR}")
+
+    files, dirs = scan(SRC_DIR)
+    if not files:
+        sys.exit("src 目录里没有文件")
+
+    manifest = {
+        "name": args.name,
+        "version": args.version,
+        "base": args.base.rstrip("/"),
+        "entry": "play.lua",
+        "files": files,
+        "dirs": dirs,
+        "support": SUPPORT,
+        "total_bytes": sum(f["size"] for f in files),
+    }
+
+    with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+
+    print(f"写入 {args.out}")
+    print(f"  {len(files)} 个文件, {manifest['total_bytes']} 字节")
+    for f in files:
+        print(f"    {f['path']:22s} {f['size']:>8d}  {f['sha1'][:12]}")
+
+
+if __name__ == "__main__":
+    main()

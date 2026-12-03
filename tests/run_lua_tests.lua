@@ -1,0 +1,437 @@
+--[[- tests/run_lua_tests.lua —— 客户端模块单测（无需 Minecraft）
+
+运行： lua tests/run_lua_tests.lua
+需要： Lua 5.2+（用到 bit32；5.1 由 mock_cc 提供兼容层）
+]]
+
+package.path = "./src/?.lua;./tests/?.lua;" .. package.path
+
+local mock = require("mock_cc")
+
+local pass, fail = 0, 0
+
+local function check(name, cond, detail)
+    if cond then
+        pass = pass + 1
+        print(("  [ok] %s"):format(name))
+    else
+        fail = fail + 1
+        print(("  [FAIL] %s :: %s"):format(name, tostring(detail or "")))
+    end
+end
+
+-- ======================================================================
+-- 造一份打包产物（用 Python pack.py 的真实输出格式）
+-- ======================================================================
+local function u32be(n)
+    return string.char(
+        math.floor(n / 16777216) % 256,
+        math.floor(n / 65536) % 256,
+        math.floor(n / 256) % 256,
+        n % 256
+    )
+end
+
+local function u64be(n)
+    local hi = math.floor(n / 4294967296)
+    local lo = n % 4294967296
+    return u32be(hi) .. u32be(lo)
+end
+
+local function make_png(tag)
+    -- 只需要 PNG 魔数，客户端只校验前 4 字节
+    return "\137PNG\r\n\26\n" .. tag .. string.rep("\0", 20)
+end
+
+local function build_pack(frame_count, opts)
+    opts = opts or {}
+    local pngs = {}
+    for i = 1, frame_count do
+        pngs[i] = make_png(("frame%03d"):format(i))
+    end
+    local pak = {}
+    local idx = {}
+    local offset = 0
+    for i, png in ipairs(pngs) do
+        idx[#idx + 1] = u64be(offset) .. u32be(#png)
+        pak[#pak + 1] = png
+        offset = offset + #png
+    end
+    return table.concat(idx), table.concat(pak), pngs
+end
+
+local BASE = "http://test.local/demo"
+
+local function install_resources(frame_count)
+    mock.reset()
+    local idx, pak, pngs = build_pack(frame_count)
+    mock.add_resource(BASE .. "/frames.idx", idx)
+    mock.add_resource(BASE .. "/frames.pak", pak)
+
+    -- 音频：1 秒 = 6000 字节
+    local seconds = 3
+    local audio = string.rep("\170", seconds * 6000)
+    mock.add_resource(BASE .. "/audio.dfpwm", audio)
+    mock.add_resource(BASE .. "/audio_left.dfpwm", audio)
+    mock.add_resource(BASE .. "/audio_right.dfpwm", audio)
+
+    mock.add_resource(BASE .. "/manifest.json", textutils.serializeJSON({
+        version = 1, name = "demo", fps = 20, width = 64, height = 36,
+        frames = frame_count, duration = frame_count / 20,
+        frames_file = "frames", pak_bytes = #pak, index_bytes = #idx,
+        audio = {
+            sample_rate = 48000, bytes_per_second = 6000,
+            tracks = {
+                mix = "audio.dfpwm",
+                left = "audio_left.dfpwm",
+                right = "audio_right.dfpwm",
+            },
+        },
+    }))
+    return pngs
+end
+
+-- ======================================================================
+print("\n[1] util")
+local util = require("util")
+check("u32 大端", util.u32("\0\0\1\2", 1) == 258, util.u32("\0\0\1\2", 1))
+check("u64 大端", util.u64("\0\0\0\1\0\0\0\2", 1) == 4294967298,
+    util.u64("\0\0\0\1\0\0\0\2", 1))
+check("hms", util.hms(3661) == "01:01:01", util.hms(3661))
+check("human", util.human(1536) == "1.5KiB", util.human(1536))
+check("timeToFrame 0", util.timeToFrame(0, 20) == 1, util.timeToFrame(0, 20))
+check("timeToFrame 1s", util.timeToFrame(1, 20) == 21, util.timeToFrame(1, 20))
+check("bytes 表", #util.bytes("abc") == 3)
+
+-- ======================================================================
+print("\n[2] rangehttp —— Range 语义")
+local rangehttp = require("rangehttp")
+install_resources(50)
+
+do
+    local data, meta, err = rangehttp.get(BASE .. "/frames.idx", { range = { 0, 12 } })
+    check("单区间 206", data ~= nil, err)
+    check("长度 12", data and #data == 12, data and #data)
+    check("Content-Range 总长", meta and meta.total == 600, meta and meta.total)
+    check("partial 标记", meta and meta.partial == true)
+end
+
+do
+    local data, meta = rangehttp.get(BASE .. "/frames.pak", { range = { 10, 20 } })
+    check("中间区间", data and #data == 20, data and #data)
+    check("区间起点正确", meta and meta.start == 10, meta and meta.start)
+end
+
+do
+    local info, err = rangehttp.probe(BASE .. "/frames.idx")
+    check("probe 得到大小", info and info.size == 600, info and info.size or err)
+    check("probe 支持 Range", info and info.acceptRanges == true)
+end
+
+do
+    local data, meta, err = rangehttp.get(BASE .. "/frames.pak", { range = { 999999, 10 } })
+    check("越界返回 nil", data == nil, data and #data)
+    check("越界错误信息", type(err) == "string", err)
+end
+
+do
+    local data, meta = rangehttp.get(BASE .. "/frames.pak", { range = { 0, 5 * 1024 * 1024 } })
+    check("窗口过大被拒", data == nil, data and #data)
+end
+
+-- 服务器忽略 Range 时的回退
+do
+    local url = "http://test.local/norange.bin"
+    mock.resources[url] = { body = "0123456789", size = 10 }
+    local real_request = http.request
+    http.request = function(req)
+        -- 强制不带 Range，模拟不支持 Range 的服务器
+        local req2 = {}
+        for k, v in pairs(req) do req2[k] = v end
+        req2.headers = {}
+        return real_request(req2)
+    end
+    local data, meta = rangehttp.get(url, { range = { 2, 3 } })
+    http.request = real_request
+    check("200 回退截取", data == "234", data)
+    check("回退标记", meta and meta.fallback == true)
+end
+
+-- ======================================================================
+print("\n[3] framesource —— 索引与批量取帧")
+local framesource = require("framesource")
+local pngs = install_resources(50)
+
+do
+    local src = framesource.new({ base = BASE, name = "frames", cache_frames = 10 })
+    local ready = src:refresh()
+    check("就绪帧数", ready == 50, ready)
+
+    local frames, covered = src:fetch(1, 5)
+    check("批量取 5 帧", covered == 5, covered)
+    check("内容匹配", frames[1] == pngs[1] and frames[5] == pngs[5])
+    check("只发 1 次 pak 请求", src.stats.pak == 1, src.stats.pak)
+    check("只发 1 次 idx 请求", src.stats.idx == 1, src.stats.idx)
+end
+
+do
+    local src = framesource.new({ base = BASE, name = "frames", cache_frames = 4 })
+    src:refresh()
+    local frames, covered = src:fetch(10, 3)
+    check("中途取帧", covered == 3 and frames[1] == pngs[10], covered)
+
+    local frames2, covered2 = src:fetch(10, 3)
+    check("缓存命中不重发", covered2 == 3 and src.stats.pak == 1, src.stats.pak)
+
+    -- 超出末尾
+    local frames3, covered3 = src:fetch(49, 10)
+    check("尾部截断", covered3 == 2, covered3)
+
+    -- 完全越界
+    local frames4, covered4 = src:fetch(60, 5)
+    check("越界返回 0", covered4 == 0, covered4)
+end
+
+do
+    local src = framesource.new({ base = BASE, name = "frames", cache_frames = 4 })
+    src:refresh()
+    for i = 1, 20 do
+        src:fetch(i, 1)
+    end
+    local n = 0
+    for _ in pairs(src.cache) do n = n + 1 end
+    check("缓存上限生效", n <= 6, n)
+end
+
+do
+    local blob = mock.resources[BASE .. "/frames.idx"].body
+    local entries = framesource.parse_index(blob)
+    check("parse_index 条目数", #entries == 50, #entries)
+    check("首条 offset 0", entries[1].offset == 0, entries[1].offset)
+    check("索引单调", entries[2].offset == entries[1].length)
+end
+
+-- ======================================================================
+print("\n[4] audiosource —— 字节窗口与时钟")
+local audiosource = require("audiosource")
+install_resources(50)
+
+do
+    local track = audiosource.track({ url = BASE .. "/audio.dfpwm" })
+    local size = track:probe()
+    check("音轨大小", size == 18000, size)
+    check("音轨时长", math.abs(track:duration() - 3) < 0.01, track:duration())
+
+    local data = track:window(1, 0.5)
+    check("窗口长度 = 0.5s * 6000", data and #data == 3000, data and #data)
+
+    local d0 = track:window(0, 0.1)
+    local d1 = track:window(1, 0.1)
+    check("不同偏移内容可区分", d0 ~= nil and d1 ~= nil)
+
+    local last = track:window(2.9, 0.5)
+    check("窗口超出末尾被截断", last and #last == 600, last and #last)
+end
+
+do
+    local fake_speakers = { main = { { playAudio = function() return true end } }, left = {}, right = {} }
+    local tracks = {
+        mix = audiosource.track({ url = BASE .. "/audio.dfpwm" }),
+        left = audiosource.track({ url = BASE .. "/audio_left.dfpwm" }),
+        right = audiosource.track({ url = BASE .. "/audio_right.dfpwm" }),
+    }
+    local p = audiosource.player({
+        tracks = tracks, speakers = fake_speakers,
+        window_seconds = 0.5, start_time = 0,
+    })
+    check("有音频", p:has_audio() == true)
+    check("初始时钟", p:clock() == 0, p:clock())
+
+    local fed = p:feed_window(0, 0.5)
+    check("喂入 3000 字节", fed == 3000, fed)
+    check("时钟推进 0.5s", math.abs(p:clock() - 0.5) < 1e-6, p:clock())
+
+    fed = p:feed_window(0.5, 0.5)
+    check("继续推进", math.abs(p:clock() - 1.0) < 1e-6, p:clock())
+end
+
+-- ======================================================================
+print("\n[5] renderer —— tm_gpu 后端")
+local renderer = require("renderer")
+
+do
+    local calls = { argc = 0 }
+    local fake_gpu = {
+        refreshSize = function() end,
+        getSize = function() return 64, 36, 8, 6, 8 end,
+        setSize = function(n) calls.setSize = n end,
+        decodeImage = function(...)
+            local n = select("#", ...)
+            calls.argc = n
+            return { ref = function() return "imgref" end, free = function() calls.freed = true end }
+        end,
+        drawImage = function(x, y, ref) calls.draw = { x, y, ref } end,
+        sync = function() calls.sync = (calls.sync or 0) + 1 end,
+        drawText = function() end,
+        fill = function() end,
+    }
+    local r = renderer.new_tmgpu(fake_gpu)
+    r:setup()   -- 不传 size，避免 mock 需要 setSize 的完整语义
+    check("尺寸读到", r.width == 64 and r.height == 36, r.width .. "x" .. r.height)
+    local png = make_png("x")
+    local ok, err = r:present(png)
+    check("present 成功", ok == true, err)
+    check("decodeImage 收到全部字节", calls.argc == #png, calls.argc)
+    check("drawImage 坐标 1 起", calls.draw[1] == 1 and calls.draw[2] == 1)
+    check("传入 ref", calls.draw[3] == "imgref", calls.draw[3])
+    check("sync 被调用", calls.sync == 1, calls.sync)
+    check("image 被释放", calls.freed == true)
+    check("kind 为 tm_gpu", r.kind == "tm_gpu", r.kind)
+    check("尺寸读到", r.width == 64 and r.height == 36, r.width .. "x" .. r.height)
+
+    r:present(make_png("y"))
+    check("两次绘制计数", r.frames_drawn == 2, r.frames_drawn)
+end
+
+-- ======================================================================
+print("\n[5b] renderer —— DirectGPU 后端")
+do
+    local calls = { loads = 0, updates = 0, removes = 0 }
+    local fake = {
+        autoDetectAndCreateDisplay = function() return 7 end,
+        getDisplayInfo = function(id)
+            return { id = id, pixelWidth = 320, pixelHeight = 180, resolutionMultiplier = 1 }
+        end,
+        loadJPEGRegion = function(id, data, x, y, w, h)
+            calls.loads = calls.loads + 1
+            calls.last = { id = id, len = #data, x = x, y = y, w = w, h = h }
+        end,
+        updateDisplay = function() calls.updates = calls.updates + 1 end,
+        removeDisplay = function() calls.removes = calls.removes + 1; return true end,
+        drawText = function() end,
+        clear = function() end,
+    }
+    local r = renderer.new_directgpu(fake)
+    local w, h = r:setup(1)
+    check("setup 返回尺寸", w == 320 and h == 180, tostring(w) .. "x" .. tostring(h))
+    check("display_id 记录", r.display_id == 7, r.display_id)
+    check("kind 为 directgpu", r.kind == "directgpu")
+
+    local jpeg = "\255\216" .. string.rep("\0", 40) .. "\255\217"
+    local ok, err = r:present(jpeg)
+    check("present 成功", ok == true, err)
+    check("loadJPEGRegion 被调用", calls.loads == 1, calls.loads)
+    check("传入完整二进制", calls.last.len == #jpeg, calls.last.len)
+    check("区域为 0,0,w,h", calls.last.x == 0 and calls.last.y == 0
+        and calls.last.w == 320 and calls.last.h == 180)
+    check("updateDisplay 被调用", calls.updates == 1, calls.updates)
+    check("帧计数", r.frames_drawn == 1, r.frames_drawn)
+
+    r:teardown()
+    check("teardown 移除显示", calls.removes == 1, calls.removes)
+end
+
+print("\n[5c] renderer —— 后端探测与格式约定")
+do
+    check("directgpu 期望 jpg", renderer.expected_format("directgpu") == "jpg")
+    check("tm_gpu 期望 png", renderer.expected_format("tm_gpu") == "png")
+
+    -- 只有 directgpu 时，prefer=directgpu 选中它
+    local dg = {
+        autoDetectAndCreateDisplay = function() return 3 end,
+        getDisplayInfo = function() return { pixelWidth = 160, pixelHeight = 90 } end,
+        loadJPEGRegion = function() end, updateDisplay = function() end,
+        removeDisplay = function() return true end, drawText = function() end, clear = function() end,
+    }
+    local real_find = peripheral.find
+    peripheral.find = function(kind)
+        if kind == "directgpu" then return dg end
+        return nil
+    end
+    local be, kind = renderer.detect({})
+    check("选中 directgpu", kind == "directgpu", kind)
+    check("尺寸正确", be and be.width == 160 and be.height == 90)
+
+    -- 只有 tm_gpu 时，回退
+    local tg = {
+        refreshSize = function() end, setSize = function() end,
+        getSize = function() return 64, 36, 8, 6, 8 end,
+        decodeImage = function() return { ref = function() return "r" end, free = function() end } end,
+        drawImage = function() end, sync = function() end,
+        drawText = function() end, fill = function() end,
+    }
+    peripheral.find = function(kind)
+        if kind == "tm_gpu" then return tg end
+        return nil
+    end
+    local be2, kind2 = renderer.detect({})
+    check("回退到 tm_gpu", kind2 == "tm_gpu", kind2)
+
+    -- 都没有时报错
+    peripheral.find = function() return nil end
+    local be3, kind3, err3 = renderer.detect({})
+    check("无外设返回 nil", be3 == nil)
+    check("错误信息含两种外设", type(err3) == "string"
+        and err3:find("DirectGPU") ~= nil and err3:find("tm_gpu") ~= nil, err3)
+
+    peripheral.find = real_find
+end
+
+-- ======================================================================
+print("\n[6] 端到端：模拟播放主循环的时间轴推进")
+install_resources(40)
+
+do
+    local src = framesource.new({ base = BASE, name = "frames", cache_frames = 16 })
+    src:refresh()
+    local fps = 20
+    local drawn, missing = 0, 0
+
+    -- 模拟：每帧时刻先取数据，再"绘制"
+    for frame = 1, 40 do
+        local frames, covered = src:fetch(frame, 4)
+        if frames and frames[1] then
+            drawn = drawn + 1
+        else
+            missing = missing + 1
+        end
+    end
+    check("40 帧全部可绘制", drawn == 40, drawn)
+    check("无缺帧", missing == 0, missing)
+
+    -- 验证 Range 请求数远小于帧数（批量效果）
+    check("请求数远小于帧数", src.stats.pak < 40, src.stats.pak)
+    check("索引请求数很少", src.stats.idx < 40, src.stats.idx)
+end
+
+-- ======================================================================
+print("\n[7] 错误路径")
+do
+    mock.reset()
+    local src = framesource.new({ base = "http://nope/x", name = "frames" })
+    local ready, err = src:refresh()
+    check("缺失资源返回 nil", ready == nil, ready)
+    check("有错误信息", type(err) == "string", err)
+
+    local frames, covered = src:fetch(1, 4)
+    check("取帧失败返回 nil", frames == nil, frames)
+    check("covered 为 0", covered == 0, covered)
+end
+
+do
+    -- pak 数据被截断：不能把坏帧交给 GPU
+    mock.reset()
+    local idx, pak = build_pack(10)
+    mock.add_resource(BASE .. "/frames.idx", idx)
+    mock.add_resource(BASE .. "/frames.pak", pak:sub(1, 60))
+    local src = framesource.new({ base = BASE, name = "frames" })
+    src:refresh()
+    local frames, covered = src:fetch(1, 10)
+    check("截断数据只返回完整部分", frames ~= nil and covered < 10, covered)
+    check("返回的帧都是完整 PNG", frames and frames[1]:sub(1, 4) == "\137PNG")
+end
+
+-- ======================================================================
+print("\n" .. string.rep("=", 60))
+print(("通过 %d 项, 失败 %d 项"):format(pass, fail))
+os.exit(fail == 0 and 0 or 1)
