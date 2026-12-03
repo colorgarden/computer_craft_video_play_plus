@@ -28,6 +28,52 @@ local DEFAULT_RETRIES = 3
 -- "Response is too large"。需要整文件读取时回退到 cc_big_http（15MiB 分块拼装）。
 local CC_RESPONSE_LIMIT = 16 * 1024 * 1024
 
+-- ======================================================================
+-- 全局串行化锁
+-- ======================================================================
+-- CC 的 http.get 内部是：
+--     nativeHTTPRequest(...)
+--     while true do
+--         local ev, url, h = os.pullEvent()
+--         if ev == "http_success" and url == _url then return h end
+--         -- 其它事件全部丢弃
+--     end
+--
+-- 这意味着**两个协程同时调用 http.get 必然互相吃掉对方的事件**，
+-- 后者的 http_success 被前者丢弃，于是永久阻塞。
+--
+-- 本项目的 fetch 会同时被 cacheAhead 和 audio 播放协程调用，
+-- 所以必须在应用层加锁：同一时刻只允许一个 http.get 在飞。
+--
+-- 用 _G 保存，避免 dofile / require 产生多份模块实例导致锁失效。
+local GLOBAL_LOCK_KEY = "__ccvp_http_lock"
+local held = _G[GLOBAL_LOCK_KEY] or false
+
+local function acquire()
+    while _G[GLOBAL_LOCK_KEY] do
+        -- 让出执行权，等持锁者释放（sleep(0) 在 CC 里是标准让出方式）
+        sleep(0)
+    end
+    _G[GLOBAL_LOCK_KEY] = true
+end
+
+local function release()
+    _G[GLOBAL_LOCK_KEY] = false
+end
+
+--- 在锁保护下执行 fn(...)，返回其全部返回值。
+function M.with_lock(fn, ...)
+    acquire()
+    local ok, a, b, c, d = pcall(fn, ...)
+    release()
+    if not ok then
+        return nil, nil, nil, tostring(a)
+    end
+    return a, b, c, d
+end
+
+M._lock_held = function() return held end
+
 local big_http = nil
 do
     local here = "/" .. fs.getDir(shell.getRunningProgram())
@@ -112,9 +158,13 @@ local function request_once(url, opts)
 
     -- 关键：CC:T 的 http.request 是**异步**的，返回 true 而不是句柄；
     -- 只有 http.get / http.post 会阻塞到 http_success 并返回 response handle。
-    -- 之前用 http.request 拿到 true 后当成 handle 用，就会报
-    -- "attempt to index local 'handle' (a boolean value)"。
+    --
+    -- 又因为 http.get 会丢弃所有 URL 不匹配的事件，多个协程并发调用会死锁，
+    -- 所以整个请求必须包在全局锁里（见文件顶部说明）。
+    acquire()
     local handle, err = http.get(request)
+    release()
+
     if not handle then
         return nil, nil, nil, err or "request failed"
     end

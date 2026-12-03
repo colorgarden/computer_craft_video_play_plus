@@ -778,35 +778,99 @@ local function wait_speakerlib_ready(timeout)
 end
 
 -- ---------------------------------------------------------------------
--- 预缓存（上游：最多前 20 秒 = fps*20 帧，10 帧一批，并发下载）
+-- 预缓存
 -- ---------------------------------------------------------------------
+-- 上游策略：最多前 20 秒（fps*20 帧），10 帧一批，并发下载。
+--
+-- 问题：分辨率高时单帧很大（984x656 约 40 KB/帧），400 帧就是 16 MB，
+-- CC 的 http 要跑很久，看起来像卡死。所以这里加两道保护：
+--   1. 字节预算：总量超过 PRECACHE_BUDGET 就按比例裁帧（至少保留 3 秒）
+--   2. 并发上限：CC 的 httpMaxRequests 是 16，再多会排队，反而更慢
 local start_frame = util.timeToFrame(opts.start, fps)
 if start_frame > total_frames then start_frame = 1 end
 
-local precache_frames = math.min(total_frames - start_frame + 1, fps * PRECACHE_SECONDS)
-local batches = {}
-for first = start_frame, start_frame + precache_frames - 1, BATCH_SIZE do
-    batches[#batches + 1] = { first = first, count = math.min(BATCH_SIZE, start_frame + precache_frames - first) }
+local PRECACHE_BUDGET = 3 * 1024 * 1024   -- 3 MiB，留足余量给后续缓冲
+
+--- 采样若干帧估算平均帧大小
+local function estimate_frame_size()
+    local probe = math.min(8, total_frames - start_frame + 1)
+    if probe <= 0 then return 0 end
+    local frames = fsrc:fetch(start_frame, probe)
+    if not frames then return 0 end
+    local total = 0
+    for i = 1, #frames do total = total + #frames[i] end
+    return total / #frames
 end
 
-print(("Pre-caching first %d frames (%d batches)..."):format(precache_frames, #batches))
-local t_pre = os.clock()
-local pre_fail = 0
-
--- 上游用 parallel.waitForAll 并发下载；这里保持并发，但受 CC 16 个并发请求限制
-local tasks = {}
-for _, batch in ipairs(batches) do
-    tasks[#tasks + 1] = function()
-        local frames, covered, err = fsrc:fetch(batch.first, batch.count)
-        if not frames then
-            pre_fail = pre_fail + 1
-            if opts.debug then print("[E] " .. batch.first .. " " .. tostring(err)) end
-        end
+local avg_frame = estimate_frame_size()
+local wanted = math.min(total_frames - start_frame + 1, fps * PRECACHE_SECONDS)
+local precache_frames = wanted
+if avg_frame > 0 then
+    local affordable = math.floor(PRECACHE_BUDGET / avg_frame)
+    -- 至少保留 3 秒，否则起播立刻饥饿
+    local floor_frames = math.min(wanted, fps * 3)
+    if affordable < floor_frames then
+        affordable = floor_frames
+    end
+    if affordable < precache_frames then
+        print(("Precache trimmed: %.1f KB/frame, budget %d MiB -> %d frames (was %d)")
+            :format(avg_frame / 1024, PRECACHE_BUDGET / 1024 / 1024, affordable, wanted))
+        precache_frames = affordable
+    else
+        print(("Precache: %.1f KB/frame, %d frames (%.1f MB)")
+            :format(avg_frame / 1024, precache_frames, avg_frame * precache_frames / 1024 / 1024))
     end
 end
-if #tasks > 0 then
-    parallel.waitForAll(util.unpack(tasks))
+
+local batches = {}
+for first = start_frame, start_frame + precache_frames - 1, BATCH_SIZE do
+    batches[#batches + 1] = {
+        first = first,
+        count = math.min(BATCH_SIZE, start_frame + precache_frames - first),
+    }
 end
+
+print(("Pre-caching %d frames (%d batches, serial)...")
+    :format(precache_frames, #batches))
+local t_pre = os.clock()
+local pre_fail = 0
+local pre_done = 0
+
+-- 逐批串行下载。
+--
+-- 为什么不能并发：CC 的 http.get 内部是
+--     while true do local ev = os.pullEvent() ... end
+-- 它会**丢弃所有 URL 不匹配的事件**。多个协程同时调用 http.get 时，
+-- A 会吃掉 B 的 http_success，B 永远等不到自己的事件 → 死锁。
+-- 上游 play.lua 之所以能并发，是因为它用 http.request（异步）+
+-- 单一事件分发器；这里没有那套机制，所以老老实实串行。
+--
+-- 串行不代表慢：每个批次只有 2 个请求（索引 + 数据），
+-- 服务端实测 46~72ms/请求，40 批约 6~10 秒。
+local t_pre = os.clock()
+local pre_fail = 0
+local pre_done = 0
+local last_report = t_pre
+
+for _, batch in ipairs(batches) do
+    local frames, covered, err = fsrc:fetch(batch.first, batch.count)
+    if not frames then
+        pre_fail = pre_fail + 1
+        print(("[E] batch %d: %s"):format(batch.first, tostring(err)))
+    else
+        pre_done = pre_done + covered
+    end
+
+    local now = os.clock()
+    if now - last_report >= 1.0 or pre_done >= precache_frames then
+        last_report = now
+        print(("  cached %d/%d (%d%%) %.1fs")
+            :format(pre_done, precache_frames,
+                math.floor(pre_done * 100 / math.max(1, precache_frames)),
+                now - t_pre))
+    end
+end
+
 print(("Initial caching completed in %.2fs%s")
     :format(os.clock() - t_pre, pre_fail > 0 and (" (" .. pre_fail .. " failed)") or ""))
 

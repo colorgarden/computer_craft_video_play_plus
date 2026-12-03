@@ -220,6 +220,11 @@ function M.reset()
     M.resources = {}
     M.prefixes = {}
     M.request_log = {}
+    -- 清掉可能残留的在飞状态与锁（上一个测试用例中途 yield 掉的情况）
+    M.inflight = nil
+    M.pending_success = nil
+    M.pending_failure = nil
+    _G["__ccvp_http_lock"] = false
 end
 
 local function parse_range(header, total)
@@ -267,12 +272,12 @@ http = {}
 -- http_success / http_failure 事件给出。这里如实模拟，防止再出现
 -- 「把 true 当 handle 用」的 bug。
 function http.request(req_or_url, maybe_body, maybe_headers, maybe_binary)
-    local ok, err = pcall(do_request, req_or_url, maybe_body, maybe_headers, maybe_binary)
+    local ok, res = pcall(do_request, req_or_url, maybe_body, maybe_headers, maybe_binary)
     if not ok then
-        M.pending_failure = err
-        return false, tostring(err)
+        M.pending_failure = res
+        return false, tostring(res)
     end
-    M.pending_success = err  -- do_request 返回 handle
+    M.pending_success = res
     return true
 end
 
@@ -286,6 +291,58 @@ function http._drain()
     local h = M.pending_success
     M.pending_success = nil
     return h
+end
+
+-- 模拟 CC 的 http.get：它内部会 while pullEvent() 直到匹配自己的 URL，
+-- 期间**丢弃所有其它事件**。多个协程并发调用会互相吃掉事件从而死锁。
+--
+-- 这里用 M.inflight 记录当前在飞的 URL：如果已有别的 URL 在飞，
+-- 说明调用方没有串行化，直接报错（让 bug 在测试里暴露，而不是挂死）。
+function http.get(url, headers, binary)
+    local req
+    if type(url) == "table" then
+        req = url
+    else
+        req = { url = url, headers = headers, binary = binary }
+    end
+
+    local myUrl = req.url
+    if M.inflight and M.inflight ~= myUrl then
+        error(("http.get 并发冲突：%q 在飞时又请求 %q（CC 会丢弃对方事件导致死锁）")
+            :format(M.inflight, myUrl), 2)
+    end
+    M.inflight = myUrl
+    -- 模拟网络等待：真实 CC 在这里 os.pullEvent()，会切换协程。
+    -- 加 yield 让「并发调用」在测试里真的能重叠，否则串行化 bug 测不出来。
+    local co, is_main = coroutine.running()
+    if co and not is_main then coroutine.yield() end
+    local ok, res = pcall(do_request, req)
+    M.inflight = nil
+    if not ok then
+        return nil, tostring(res)
+    end
+    return res
+end
+
+function http.post(url, body, headers)
+    local req
+    if type(url) == "table" then
+        req = url
+    else
+        req = { url = url, body = body, headers = headers, method = "POST" }
+    end
+
+    local myUrl = req.url
+    if M.inflight and M.inflight ~= myUrl then
+        error(("http.post 并发冲突：%q 在飞时又请求 %q"):format(M.inflight, myUrl), 2)
+    end
+    M.inflight = myUrl
+    local ok, res = pcall(do_request, req)
+    M.inflight = nil
+    if not ok then
+        return nil, tostring(res)
+    end
+    return res
 end
 
 --- 真正构造响应（原来的 request 逻辑）
@@ -343,21 +400,6 @@ function do_request(req_or_url, maybe_body, maybe_headers, maybe_binary)
         ["Content-Range"] = ("bytes %d-%d/%d"):format(s, e, total),
         ["Accept-Ranges"] = "bytes",
     })
-end
-
-function http.get(url, headers, binary)
-    -- CC 的 http.get 是同步的：接受表或字符串，阻塞到结果返回
-    if type(url) == "table" then
-        http.request(url)
-        return http._drain()
-    end
-    http.request({ url = url, headers = headers, binary = binary })
-    return http._drain()
-end
-
-function http.post(url, body, headers)
-    http.request({ url = url, body = body, headers = headers, method = "POST" })
-    return http._drain()
 end
 
 -- ---------------------------------------------------------------------

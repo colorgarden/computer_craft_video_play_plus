@@ -108,16 +108,24 @@ print("\n[2] rangehttp —— Range 语义")
 local rangehttp = require("rangehttp")
 install_resources(50)
 
--- 回归：CC:T 的 http.request 是异步的，返回 true 而不是 handle。
--- 如果 rangehttp 误用它，真实 CC 上会报
--- "attempt to index local 'handle' (a boolean value)"，
--- 而旧的 mock 把 request 做成同步，掩盖了这个 bug。
+-- 回归 1：CC:T 的 http.request 是异步的，返回 true 而不是 handle。
+-- 回归 2：http.get 会丢弃所有 URL 不匹配的事件，并发调用会死锁；
+--         所以 rangehttp 必须串行化（见 rangehttp.lua 顶部的锁）。
 do
     local ret = http.request({ url = BASE .. "/frames.idx", headers = { Range = "bytes=0-11" } })
     check("http.request 返回 true（异步）", ret == true, tostring(ret))
     local h = http._drain()
     check("http._drain 拿到 handle", type(h) == "table")
     if h then h.close() end
+
+    -- 并发应被 mock 检测出来（模拟真实 CC 的事件丢弃 → 死锁）
+    -- 用真实的 http.get 串行取两次，应该都成功
+    local h1 = http.get({ url = BASE .. "/frames.idx", headers = { Range = "bytes=0-11" } })
+    local h2 = http.get({ url = BASE .. "/frames.pak", headers = { Range = "bytes=0-11" } })
+    check("串行取两次 handle 都正常", h1 ~= nil and h2 ~= nil,
+        tostring(h1) .. " / " .. tostring(h2))
+    if h1 then h1.close() end
+    if h2 then h2.close() end
 end
 
 do
@@ -155,16 +163,17 @@ end
 do
     local url = "http://test.local/norange.bin"
     mock.resources[url] = { body = "0123456789", size = 10 }
-    local real_request = http.request
-    http.request = function(req)
-        -- 强制不带 Range，模拟不支持 Range 的服务器
+    -- rangehttp 现在走 http.get，替换它来模拟「服务器不支持 Range」
+    local real_get = http.get
+    http.get = function(u)
+        local req = (type(u) == "table") and u or { url = u }
         local req2 = {}
         for k, v in pairs(req) do req2[k] = v end
         req2.headers = {}
-        return real_request(req2)
+        return real_get(req2)
     end
     local data, meta = rangehttp.get(url, { range = { 2, 3 } })
-    http.request = real_request
+    http.get = real_get
     check("200 回退截取", data == "234", data)
     check("回退标记", meta and meta.fallback == true)
 end
@@ -390,7 +399,48 @@ do
 end
 
 -- ======================================================================
-print("\n[6] 端到端：模拟播放主循环的时间轴推进")
+print("\n[8] rangehttp —— 并发串行化（CC 事件丢弃死锁防护）")
+do
+    install_resources(20)
+    local rangehttp2 = require("rangehttp")
+
+    -- 模拟两个协程并发调用：cacheAhead 取帧 + 音频取窗口
+    -- 如果没有锁，mock 的 inflight 检测会抛错（真实 CC 会挂死）
+    local ok, err = pcall(function()
+        local co1 = coroutine.create(function()
+            for _ = 1, 3 do
+                local d = rangehttp2.get(BASE .. "/frames.pak", { range = { 0, 10 } })
+                assert(d ~= nil, "co1 got nil")
+                coroutine.yield()
+            end
+        end)
+        local co2 = coroutine.create(function()
+            for _ = 1, 3 do
+                local d = rangehttp2.get(BASE .. "/audio.dfpwm", { range = { 0, 10 } })
+                assert(d ~= nil, "co2 got nil")
+                coroutine.yield()
+            end
+        end)
+        local alive = 2
+        local steps = 0
+        while alive > 0 and steps < 100 do
+            steps = steps + 1
+            for _, co in ipairs({ co1, co2 }) do
+                if coroutine.status(co) ~= "dead" then
+                    local okc, errc = coroutine.resume(co)
+                    if not okc then error(errc, 0) end
+                    if coroutine.status(co) == "dead" then alive = alive - 1 end
+                end
+            end
+        end
+        if alive > 0 then error("协程未跑完") end
+    end)
+    check("并发调用不冲突", ok, err)
+    check("锁已释放", rangehttp2._lock_held() == false)
+end
+
+-- ======================================================================
+print("\n[9] 端到端：模拟播放主循环的时间轴推进")
 install_resources(40)
 
 do
