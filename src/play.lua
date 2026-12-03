@@ -1,31 +1,35 @@
---[[- play.lua —— ComputerCraft 视频播放器（纯 CC 端 · HTTP Range 取帧与音频）
+--[[- play.lua —— ComputerCraft 视频播放器（HTTP Range 取帧与音频）
 
 与上游 computer_craft_video_play 的关系
 --------------------------------------
-**行为完全保留，只换数据通道。**
+**客户端语义保持一致，数据通道换成标准 HTTP Range。**
 
 上游：play.lua 把视频 URL 发给 Python 后端 -> 后端 yt-dlp 下载 + ffmpeg 拆帧 ->
       前端轮询任务 -> 按 10 帧一包 `GET /api/framepack` 取 FramePack ->
       整条音轨交给 speakerlib -> tm_gpu 解码渲染。
 
-本版：**没有任何后端**。视频被离线打包成静态文件（tools/pack.py），CC 自己用
-      标准 HTTP Range 按需取字节：
+本版：后端换成 Go（ccvp，见 server 分支），数据通道换成
+      「静态资源 + RFC 7233 Range」：
           * 索引   GET frames.idx   Range: bytes=(first-1)*12 ..
           * 帧数据 GET frames.pak   Range: bytes=<offset> ..
           * 音频   GET audio.dfpwm  Range: bytes=t*6000 ..
-      解码与渲染仍是 tm_gpu + speakerlib，行为、参数、调试输出、预缓存策略、
-      10 帧一批、边播边缓冲、追帧同步、错误日志、结尾 ID 提示全部一致。
+      也支持纯静态托管（tools/pack.py 产物），此时不需要任何后端。
+      解码与渲染仍是 DirectGPU / tm_gpu + speakerlib，
+      参数、调试输出、预缓存策略、10 帧一批、边播边缓冲、追帧同步保持一致。
 
 为什么必须逐帧取
 ----------------
-CC 的 Lua 没有 H.264/VP9 解码器，也没有 ffmpeg，所以「转码」只能在打包阶段
-完成。运行时 CC 只做三件它真能做的事：
+CC 的 Lua 没有 H.264/VP9 解码器，也没有 ffmpeg，所以「转码」只能在后端或
+打包阶段完成。运行时 CC 只做三件它真能做的事：
     1. HTTP Range 取字节        （rangehttp.lua，超 16MiB 回退 cc_big_http）
-    2. PNG 交给 tm_gpu 解码      （Tom's Peripherals 的 STBImage）
+    2. JPEG/PNG 交给图形外设解码 （DirectGPU / tm_gpu 的 STBImage）
     3. DFPWM 交给 speaker 播放   （cc.audio.dfpwm / speakerlib）
 
-静态资源布局（tools/pack.py 产出）
-----------------------------------
+重要约束：CC 的 http.get 会丢弃所有 URL 不匹配的事件，
+多个协程并发请求必然死锁。rangehttp.lua 用全局锁串行化所有请求。
+
+静态资源布局（ccvp 或 tools/pack.py 产出）
+------------------------------------------
     manifest.json        元信息（fps / 尺寸 / 帧数 / 音轨）
     frames.idx           每帧 12 字节，大端 offset u64 + length u32
     frames.pak           帧连续流（JPEG 或 PNG，由 manifest.format 决定）
@@ -43,15 +47,17 @@ CC 的 Lua 没有 H.264/VP9 解码器，也没有 ffmpeg，所以「转码」只
     speakerlib.lua    https://git.liulikeji.cn/xingluo/cc_speakerlib/raw/branch/main/speakerlib.lua
     cc_big_http.lua   https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua
 
-用法（与上游一致，只多了 -audio / -backend / -t）
--------------------------------------------------
-    play <base_url 或 manifest.json> [options]
+用法（与上游一致）
+------------------
+    play <视频URL | task_id | 静态包目录> [options]
 
-    play https://example.com/demo/
-    play https://example.com/demo/ -debug
-    play https://example.com/demo/ -t 30 -res 1
+    play http://example.com/video.mp4              # 走默认后端转码
+    play a87dc1002                                 # 播放已有任务
+    play http://example.com/demo/                  # 静态包目录
+    play "https://www.bilibili.com/video/BV..."    # CC 端解析直链，后端转码
 
 Options:
+    -server <url>   后端地址（默认 http://colorgarden.top:8437）
     -debug          调试信息（帧进度 / FPS / 渲染耗时 / 分辨率 / ID）
     -backend <kind> directgpu（默认）| tmgpu
     -res <N>        DirectGPU 分辨率倍率（0=自动）
@@ -60,7 +66,11 @@ Options:
     -size <N>       GPU Size，16-64（tm_gpu）
     -gpu <id>       指定外设
     -t <sec>        从第 N 秒开始
+    -fps <N>        请求后端打包的帧率（默认 20）
+    -batch <N>      单次 Range 取帧数（默认 10）
     -audio <mode>   speakerlib（默认）| range | off
+    -page <N>       B 站分 P 序号
+    -height <N>     B 站优先清晰度高度
     -loop           循环
     -help           帮助
 ]]
