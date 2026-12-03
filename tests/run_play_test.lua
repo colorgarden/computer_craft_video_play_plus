@@ -148,69 +148,6 @@ local function make_speaker()
     }
 end
 
--- 时钟：只在 sleep / pullEvent 时前进（模拟真实时间流逝）。
--- 不能在 os.clock 里自增，否则每次查询都推进时间，播放循环会瞬间跑完。
-local clock_value = 0
-local real_clock = os.clock
-os.clock = function() return clock_value end
-
-local real_sleep = sleep
-sleep = function(sec)
-    clock_value = clock_value + (tonumber(sec) or 0.05)
-    local co, is_main = coroutine.running()
-    if co and not is_main then coroutine.yield() end
-end
-
--- 定时器：记录每个协程最后一次启动的定时器及其时长。
--- 每次事件只推进「至多 0.1 秒」，避免 60 秒的超时定时器把时钟直接推到底。
-local timers, timer_seq = {}, 0
-local MAX_ADVANCE = 0.1
-
-os.startTimer = function(sec)
-    timer_seq = timer_seq + 1
-    local co = coroutine.running()
-    timers[co or "main"] = { id = timer_seq, dur = tonumber(sec) or 0 }
-    return timer_seq
-end
-
-os.pullEvent = function(name)
-    local co, is_main = coroutine.running()
-    if co and not is_main then coroutine.yield() end
-    local rec = timers[co or "main"]
-    if rec then
-        clock_value = clock_value + math.min(rec.dur, MAX_ADVANCE)
-    end
-    local id = rec and rec.id or nil
-    if name then return name, id end
-    return "timer", id
-end
-
--- parallel.waitForAny：轮流跑每个协程，直到全部结束或达到步数上限
-local STEP_LIMIT = 5000
-local step_counter = 0
-parallel.waitForAny = function(...)
-    local cos = {}
-    for _, fn in ipairs({ ... }) do
-        cos[#cos + 1] = coroutine.create(fn)
-    end
-    local alive = #cos
-    while alive > 0 and step_counter < STEP_LIMIT do
-        step_counter = step_counter + 1
-        for i = 1, #cos do
-            local co = cos[i]
-            if co and coroutine.status(co) ~= "dead" then
-                local ok, err = coroutine.resume(co)
-                if not ok then
-                    error(err, 0)
-                end
-                if coroutine.status(co) == "dead" then
-                    cos[i] = nil
-                    alive = alive - 1
-                end
-            end
-        end
-    end
-end
 
 -- ----------------------------------------------------------------------
 -- 环境
@@ -241,7 +178,7 @@ local function setup_env(backend)
 
     -- fs：src 目录下的文件都"存在"
     local existing = {}
-    for _, name in ipairs({ "util", "rangehttp", "framesource", "audiosource",
+    for _, name in ipairs({ "util", "clock", "rangehttp", "framesource", "audiosource",
                             "renderer", "logo", "speakerlib", "cc_big_http" }) do
         existing["/test/" .. name .. ".lua"] = true
     end
@@ -279,16 +216,48 @@ local function run_play(args, backend)
     local gpu, speaker, captured, restore = setup_env(backend)
     clock_value = 0
     step_counter = 0
+    mock.virtual_time = 0
+    mock.timers = {}
+    mock.empty_pulls = 0
 
-    -- play.lua 用 `local args = {...}` 和 require，需要在同一 chunk 环境里跑
+    -- play.lua 的主循环现在直接跑在 chunk 里（不再用 parallel），
+    -- 所以要在协程里运行，由测试充当调度器：推进虚拟时钟 + resume。
     local chunk, err = loadfile("src/play.lua")
     if not chunk then
         restore()
         error(err, 0)
     end
-    local ok, run_err = pcall(chunk, table.unpack(args))
+
+    local finished = false
+    local run_err = nil
+    local co = coroutine.create(function()
+        chunk(table.unpack(args))
+        finished = true
+    end)
+
+    local step = 0
+    local MAX_STEPS = 20000
+    while not finished and step < MAX_STEPS do
+        step = step + 1
+        -- 推进虚拟时钟，让 timer 事件能到期
+        mock.advance(0.05)
+        clock_value = mock.virtual_time
+
+        local okCo, e = coroutine.resume(co)
+        if not okCo then
+            run_err = e
+            break
+        end
+        if coroutine.status(co) == "dead" then
+            finished = true
+        end
+    end
+    if not finished and not run_err then
+        run_err = "play.lua 未在 " .. MAX_STEPS .. " 步内结束（可能死循环）"
+    end
+
     restore()
-    return ok, run_err, captured, gpu_calls, audio_calls
+    return (run_err == nil), run_err, captured, gpu_calls, audio_calls
 end
 
 -- ======================================================================

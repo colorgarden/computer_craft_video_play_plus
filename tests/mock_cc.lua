@@ -221,9 +221,11 @@ function M.reset()
     M.prefixes = {}
     M.request_log = {}
     -- 清掉可能残留的在飞状态与锁（上一个测试用例中途 yield 掉的情况）
-    M.inflight = nil
-    M.pending_success = nil
-    M.pending_failure = nil
+    M.inflight_urls = {}
+    M.event_queue = {}
+    M.timers = {}
+    M.virtual_time = 0
+    M.empty_pulls = 0
     _G["__ccvp_http_lock"] = false
 end
 
@@ -268,36 +270,100 @@ end
 
 http = {}
 
--- CC:T 的 http.request 是异步的：立即返回 true，结果通过
--- http_success / http_failure 事件给出。这里如实模拟，防止再出现
--- 「把 true 当 handle 用」的 bug。
-function http.request(req_or_url, maybe_body, maybe_headers, maybe_binary)
-    local ok, res = pcall(do_request, req_or_url, maybe_body, maybe_headers, maybe_binary)
-    if not ok then
-        M.pending_failure = res
-        return false, tostring(res)
+-- ======================================================================
+-- 事件队列（模拟 CC 的单一共享事件队列）
+-- ======================================================================
+M.event_queue = {}
+M.inflight_urls = {}   -- 已发起、尚未投递结果的 URL
+
+--- 把事件压入队列（模拟 os.queueEvent）
+function M.queueEvent(name, a, b)
+    M.event_queue[#M.event_queue + 1] = { name, a, b }
+end
+
+--- 模拟 os.pullEvent(filter)：
+---   - 有 filter 时，**丢弃不匹配的事件**（与 CC 一致）
+---   - 队列空时：如果有待办 http 请求，把它们的结果投递进来；
+---     否则让出协程等下一次调度（不伪造事件）
+local function pull_event(filter)
+    -- 先把能完成的请求结果入队
+    local i = 1
+    while i <= #M.inflight_urls do
+        local u = M.inflight_urls[i]
+        local ok, res = pcall(do_request, u.req)
+        table.remove(M.inflight_urls, i)
+        if ok then
+            M.event_queue[#M.event_queue + 1] = { "http_success", u.url, res }
+        else
+            M.event_queue[#M.event_queue + 1] = { "http_failure", u.url, tostring(res) }
+        end
     end
-    M.pending_success = res
+
+    -- 到期的定时器入队
+    local now = M.clock()
+    local fired = {}
+    for id, t in pairs(M.timers) do
+        if now >= t then
+            fired[#fired + 1] = id
+        end
+    end
+    table.sort(fired)
+    for _, id in ipairs(fired) do
+        M.timers[id] = nil
+        M.event_queue[#M.event_queue + 1] = { "timer", id }
+    end
+
+    while #M.event_queue > 0 do
+        local ev = table.remove(M.event_queue, 1)
+        if not filter or ev[1] == filter or ev[1] == "terminate" then
+            return ev[1], ev[2], ev[3]
+        end
+        -- 不匹配：丢弃（CC 的真实行为）
+    end
+
+    -- 无事件可用：让出，等调用方再次 resume
+    M.empty_pulls = (M.empty_pulls or 0) + 1
+    if M.empty_pulls > M.max_empty_pulls then
+        error("mock: 事件队列持续为空（" .. M.empty_pulls .. " 次空转）"
+            .. "，检查是否忘了 startTimer 或 http.request", 2)
+    end
+    local co, is_main = coroutine.running()
+    if co and not is_main then
+        coroutine.yield()
+    end
+    return "timer", -1
+end
+
+os.pullEvent = function(filter)
+    -- 在协程里让出一次，保证多个协程能交替推进
+    local co, is_main = coroutine.running()
+    if co and not is_main then coroutine.yield() end
+    return pull_event(filter)
+end
+
+-- CC:T 的 http.request 是异步的：立即返回 true，结果通过
+-- http_success / http_failure 事件给出。这里如实模拟。
+function http.request(req_or_url, maybe_body, maybe_headers, maybe_binary)
+    local req
+    if type(req_or_url) == "table" then
+        req = req_or_url
+    else
+        req = { url = req_or_url, body = maybe_body, headers = maybe_headers, binary = maybe_binary }
+    end
+
+    -- 同 URL 的并发请求在真实 CC 里无法区分，这里直接报错帮助发现问题
+    for _, u in ipairs(M.inflight_urls) do
+        if u.url == req.url then
+            error(("http.request 同一 URL 并发：%q（结果事件无法区分）"):format(tostring(req.url)), 2)
+        end
+    end
+
+    M.inflight_urls[#M.inflight_urls + 1] = { url = req.url, req = req }
     return true
 end
 
---- 同步取回上一次 http.request 的结果（供 mock 内部与测试用）
-function http._drain()
-    if M.pending_failure then
-        local e = M.pending_failure
-        M.pending_failure = nil
-        return nil, e
-    end
-    local h = M.pending_success
-    M.pending_success = nil
-    return h
-end
-
--- 模拟 CC 的 http.get：它内部会 while pullEvent() 直到匹配自己的 URL，
--- 期间**丢弃所有其它事件**。多个协程并发调用会互相吃掉事件从而死锁。
---
--- 这里用 M.inflight 记录当前在飞的 URL：如果已有别的 URL 在飞，
--- 说明调用方没有串行化，直接报错（让 bug 在测试里暴露，而不是挂死）。
+-- 模拟 CC 的 http.get：内部 while pullEvent() 直到匹配自己的 URL，
+-- 期间丢弃所有其它事件。多个协程并发调用会互相吃掉事件从而死锁。
 function http.get(url, headers, binary)
     local req
     if type(url) == "table" then
@@ -306,22 +372,18 @@ function http.get(url, headers, binary)
         req = { url = url, headers = headers, binary = binary }
     end
 
-    local myUrl = req.url
-    if M.inflight and M.inflight ~= myUrl then
-        error(("http.get 并发冲突：%q 在飞时又请求 %q（CC 会丢弃对方事件导致死锁）")
-            :format(M.inflight, myUrl), 2)
+    local ok = http.request(req)
+    if not ok then return nil, "request failed" end
+
+    -- 与 CC 相同的消费方式：无 filter，逐事件检查
+    while true do
+        local ev, a, b = os.pullEvent()
+        if ev == "http_success" and a == req.url then
+            return b
+        elseif ev == "http_failure" and a == req.url then
+            return nil, tostring(b)
+        end
     end
-    M.inflight = myUrl
-    -- 模拟网络等待：真实 CC 在这里 os.pullEvent()，会切换协程。
-    -- 加 yield 让「并发调用」在测试里真的能重叠，否则串行化 bug 测不出来。
-    local co, is_main = coroutine.running()
-    if co and not is_main then coroutine.yield() end
-    local ok, res = pcall(do_request, req)
-    M.inflight = nil
-    if not ok then
-        return nil, tostring(res)
-    end
-    return res
 end
 
 function http.post(url, body, headers)
@@ -332,17 +394,17 @@ function http.post(url, body, headers)
         req = { url = url, body = body, headers = headers, method = "POST" }
     end
 
-    local myUrl = req.url
-    if M.inflight and M.inflight ~= myUrl then
-        error(("http.post 并发冲突：%q 在飞时又请求 %q"):format(M.inflight, myUrl), 2)
+    local ok = http.request(req)
+    if not ok then return nil, "request failed" end
+
+    while true do
+        local ev, a, b = os.pullEvent()
+        if ev == "http_success" and a == req.url then
+            return b
+        elseif ev == "http_failure" and a == req.url then
+            return nil, tostring(b)
+        end
     end
-    M.inflight = myUrl
-    local ok, res = pcall(do_request, req)
-    M.inflight = nil
-    if not ok then
-        return nil, tostring(res)
-    end
-    return res
 end
 
 --- 真正构造响应（原来的 request 逻辑）
@@ -358,11 +420,17 @@ function do_request(req_or_url, maybe_body, maybe_headers, maybe_binary)
 
     table.insert(M.request_log, { url = url, range = headers["Range"] })
 
-    local res = M.resources[url]
+    -- 去掉 rangehttp 追加的唯一标记 _ccvp=n（真实服务端会忽略未知参数）
+    local stripped = url
+    if type(url) == "string" then
+        stripped = url:gsub("[?&]_ccvp=%d+", "")
+    end
+
+    local res = M.resources[stripped]
     if not res then
         -- 前缀匹配（带随机 query 的 URL）
         for prefix, body in pairs(M.prefixes) do
-            if type(url) == "string" and url:sub(1, #prefix) == prefix then
+            if type(stripped) == "string" and stripped:sub(1, #prefix) == prefix then
                 res = body
                 break
             end
@@ -491,43 +559,58 @@ function sleep(sec)
 end
 M.sleeps = sleep_queue
 
--- 每个协程各自记录最后启动的定时器，避免协程之间互相干扰
-local timers = {}
+-- ======================================================================
+-- 虚拟时钟与定时器
+-- ======================================================================
+-- 测试里不能让真实时间流逝，用虚拟时钟：每次 pullEvent 前进一小步，
+-- 这样 os.startTimer 的到期能被稳定触发。
+M.virtual_time = 0
+M.timers = {}          -- timer_id -> 到期时间
+M.empty_pulls = 0
+M.max_empty_pulls = 2000
 local timer_seq = 0
+
+function M.clock()
+    return M.virtual_time
+end
+
+--- os.clock 返回虚拟时间（不是 CPU 时间）。
+--- 播放循环用 os.clock 算播放进度，测试里必须与定时器同一时钟。
+os.clock = function()
+    return M.virtual_time
+end
+
+--- 推进虚拟时钟（供测试控制）
+function M.advance(sec)
+    M.virtual_time = M.virtual_time + (sec or 0.1)
+end
 
 function os.startTimer(sec)
     timer_seq = timer_seq + 1
-    local co = coroutine.running()
-    timers[co or "main"] = timer_seq
-    return timer_seq
+    local id = timer_seq
+    local delay = tonumber(sec) or 0
+    if delay <= 0 then delay = 0.01 end
+    M.timers[id] = M.virtual_time + delay
+    return id
 end
 
-function os.cancelTimer()
+function os.cancelTimer(id)
+    M.timers[id] = nil
     return true
 end
 
---- pullEvent：把「本协程最后启动的定时器」当作已到期事件返回。
---- 真实 CC 会阻塞到事件发生；这里让它立即返回，测试才能推进。
-function os.pullEvent(name)
-    yield_now()
-    local co = coroutine.running()
-    local last = timers[co or "main"]
-    if name then
-        return name, last
-    end
-    return "timer", last
+function os.pullEventRaw(filter)
+    return os.pullEvent(filter)
 end
 
-function os.pullEventRaw(name)
-    return os.pullEvent(name)
+function os.queueEvent(name, a, b)
+    M.queueEvent(name, a, b)
 end
 
-function os.queueEvent()
-    return nil
-end
-
-function os.epoch()
-    return 1700000000000
+-- os.epoch("utc") 返回毫秒时间戳。测试里让它跟随虚拟时钟，
+-- 这样 play.lua 的高精度时钟能与定时器/事件推进保持一致。
+function os.epoch(what)
+    return 1700000000000 + math.floor(M.virtual_time * 1000)
 end
 
 parallel = {}

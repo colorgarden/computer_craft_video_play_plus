@@ -20,6 +20,8 @@ tm_gpu 要把 PNG 字节逐个传给 Lua 再进 Java，解码前的装箱成本�
 ]]
 
 local util = require("util")
+-- 绘制耗时用毫秒时间源：os.clock 精度 50ms，单帧渲染耗时测不出来
+local clock = require("clock")
 
 local M = {}
 
@@ -81,12 +83,12 @@ function DirectGPU:present(data)
     if not self.display_id then
         return false, "显示未初始化"
     end
-    local t0 = os.clock()
+    local t0 = clock.millis()
     local ok, err = pcall(function()
         self.gpu.loadJPEGRegion(self.display_id, data, 0, 0, self.width, self.height)
         self.gpu.updateDisplay(self.display_id)
     end)
-    self.last_draw_time = os.clock() - t0
+    self.last_draw_time = (clock.millis() - t0) / 1000
 
     if not ok then
         self.decode_fail = self.decode_fail + 1
@@ -120,13 +122,13 @@ end
 
 function DirectGPU:benchmark(data, rounds)
     rounds = rounds or 3
-    local t0 = os.clock()
+    local t0 = clock.millis()
     for _ = 1, rounds do
         pcall(function()
             self.gpu.loadJPEGRegion(self.display_id, data, 0, 0, self.width, self.height)
         end)
     end
-    return (os.clock() - t0) / rounds
+    return (clock.millis() - t0) / 1000 / rounds
 end
 
 M.DirectGPU = DirectGPU
@@ -178,7 +180,7 @@ function TmGpu:size()
 end
 
 function TmGpu:present(png)
-    local t0 = os.clock()
+    local t0 = clock.millis()
     local ok, image = pcall(function()
         return self.gpu.decodeImage(util.unpack(util.bytes(png)))
     end)
@@ -193,7 +195,7 @@ function TmGpu:present(png)
         self.gpu.sync()
     end)
     pcall(function() image:free() end)
-    self.last_draw_time = os.clock() - t0
+    self.last_draw_time = (clock.millis() - t0) / 1000
 
     if not ok2 then
         self.decode_fail = self.decode_fail + 1
@@ -223,14 +225,14 @@ end
 
 function TmGpu:benchmark(png, rounds)
     rounds = rounds or 3
-    local t0 = os.clock()
+    local t0 = clock.millis()
     for _ = 1, rounds do
         local ok, image = pcall(function()
             return self.gpu.decodeImage(util.unpack(util.bytes(png)))
         end)
         if ok and image then pcall(function() image:free() end) end
     end
-    return (os.clock() - t0) / rounds
+    return (clock.millis() - t0) / 1000 / rounds
 end
 
 M.TmGpu = TmGpu

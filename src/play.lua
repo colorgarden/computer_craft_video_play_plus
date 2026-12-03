@@ -93,7 +93,7 @@ local SUPPORT_LIBS = {
     },
 }
 
-local MODULES = { "util", "rangehttp", "framesource", "audiosource", "renderer" }
+local MODULES = { "util", "clock", "rangehttp", "framesource", "audiosource", "renderer" }
 
 local function file_exists(p)
     return fs.exists(p) and not fs.isDir(p)
@@ -122,6 +122,7 @@ if #missing_self > 0 then
 end
 
 local util = require("util")
+local clock = require("clock")
 local rangehttp = require("rangehttp")
 local framesource = require("framesource")
 local audiosource = require("audiosource")
@@ -840,49 +841,33 @@ for first = start_frame, start_frame + precache_frames - 1, BATCH_SIZE do
     }
 end
 
-print(("Pre-caching %d frames (%d batches, serial)...")
+print(("Pre-caching %d frames (%d batches, parallel)...")
     :format(precache_frames, #batches))
-local t_pre = os.clock()
+local t_pre = clock.seconds()
 local pre_fail = 0
 local pre_done = 0
 
--- 逐批串行下载。
+-- 并行预取。
 --
--- 为什么不能并发：CC 的 http.get 内部是
---     while true do local ev = os.pullEvent() ... end
--- 它会**丢弃所有 URL 不匹配的事件**。多个协程同时调用 http.get 时，
--- A 会吃掉 B 的 http_success，B 永远等不到自己的事件 → 死锁。
--- 上游 play.lua 之所以能并发，是因为它用 http.request（异步）+
--- 单一事件分发器；这里没有那套机制，所以老老实实串行。
+-- CC 的 http.get 会丢弃所有不匹配的事件，多协程并发必然死锁；
+-- 但 http.request 是异步的，可以同时发起多个。framesource:fetch_multi
+-- 用两轮 http.request（先索引、后数据）+ 一个集中收事件循环实现真并行，
+-- 并发上限 14（CC 的 httpMaxRequests 是 16）。
 --
--- 串行不代表慢：每个批次只有 2 个请求（索引 + 数据），
--- 服务端实测 46~72ms/请求，40 批约 6~10 秒。
-local t_pre = os.clock()
-local pre_fail = 0
-local pre_done = 0
-local last_report = t_pre
-
-for _, batch in ipairs(batches) do
-    local frames, covered, err = fsrc:fetch(batch.first, batch.count)
-    if not frames then
-        pre_fail = pre_fail + 1
-        print(("[E] batch %d: %s"):format(batch.first, tostring(err)))
-    else
-        pre_done = pre_done + covered
-    end
-
-    local now = os.clock()
-    if now - last_report >= 1.0 or pre_done >= precache_frames then
-        last_report = now
-        print(("  cached %d/%d (%d%%) %.1fs")
-            :format(pre_done, precache_frames,
-                math.floor(pre_done * 100 / math.max(1, precache_frames)),
-                now - t_pre))
-    end
+-- 注意：这段期间不能有其它协程在等事件，所以放在播放循环之前。
+local filled, failed, merr = fsrc:fetch_multi(batches)
+pre_done = filled
+pre_fail = failed
+if merr then
+    print(("[E] %s"):format(tostring(merr)))
 end
+print(("  cached %d/%d (%d%%) %.1fs")
+    :format(pre_done, precache_frames,
+        math.floor(pre_done * 100 / math.max(1, precache_frames)),
+        (clock.seconds() - t_pre)))
 
 print(("Initial caching completed in %.2fs%s")
-    :format(os.clock() - t_pre, pre_fail > 0 and (" (" .. pre_fail .. " failed)") or ""))
+    :format(clock.seconds() - t_pre, pre_fail > 0 and (" (" .. pre_fail .. " failed)") or ""))
 
 -- ---------------------------------------------------------------------
 -- 状态
@@ -899,165 +884,354 @@ local state = {
     draw_samples = 0,
     fps_display = 0,
     latency_display = 0,
-    last_stat = os.clock(),
+    last_stat = clock.seconds(),
     nil_count = 0,
 }
 
-local t_start = os.clock()
+local t_start = clock.seconds()
 
 local function video_clock()
     if audio_engine == "range" and audio_player then
         return audio_player:clock()
     end
-    return opts.start + (os.clock() - t_start)
+    return opts.start + (clock.seconds() - t_start)
 end
 
 -- ---------------------------------------------------------------------
--- 渲染协程（上游的追帧逻辑 + 定时器节拍）
+-- 播放引擎：单协程事件循环
 -- ---------------------------------------------------------------------
-local function renderVideo()
-    local frame_delay = 1 / fps
-    local timer_id = nil
+-- CC 只有**一个共享事件队列**，而 os.pullEvent(filter) 会丢弃不匹配的事件。
+-- 所以「一个协程等 timer、另一个协程等 http_success」这种写法必然死锁：
+--   * renderVideo 里 os.pullEvent("timer") 会吃掉 cacheAhead 的 http_success
+--   * 反之 sleep(n) 也会吃掉等待中的 http_success
+--
+-- 正确架构（也是上游 play.lua 的做法）：
+--   一个 while 循环，用 os.pullEvent() 不带 filter 收所有事件，按类型分发。
+--   HTTP 全部走异步 http.request，结果回来时再处理。
+--
+-- 本引擎的职责：
+--   * 按 video_clock 决定该画哪一帧（追帧）
+--   * 维护「当前帧后 N 秒」的缓存窗口，缺哪批发哪批（并行，最多 14 个在飞）
+--   * range 音频模式：按时间窗口拉 DFPWM 并喂给扬声器
+--   * HUD 每秒刷新一次
 
-    while state.running do
-        local target = util.timeToFrame(video_clock(), fps)
-        if target > total_frames then
-            state.running = false
-            state.stop_reason = "finished"
-            break
-        end
-        if target < 1 then target = 1 end
+local function frame_delay()
+    return 1 / fps
+end
 
-        if target > state.frame + 3 then
-            state.skipped = state.skipped + (target - state.frame)
-            state.frame = target
-        end
+-- 在飞请求：token -> {kind="frame"|"index"|"audio", ...}
+local inflight = {}
+local inflightCount = 0
+local MAX_INFLIGHT = rangehttp.MAX_PARALLEL or 14
+local tokenSeq = 0
 
-        local frame_data = fsrc.cache[state.frame]
-        if frame_data then
-            local t0 = os.clock()
-            local ok, err = rend:present(frame_data)
-            local dt = os.clock() - t0
-            fsrc.cache[state.frame] = nil
+local function startRequest(url, headers, meta)
+    tokenSeq = tokenSeq + 1
+    local token = tokenSeq
+    local sep = url:find("?", 1, true) and "&" or "?"
+    local fullURL = url .. sep .. "_ccvp=" .. token
 
-            if ok then
-                state.drawn = state.drawn + 1
-                state.draw_ms_sum = state.draw_ms_sum + dt * 1000
-                state.draw_samples = state.draw_samples + 1
-                if dt * 1000 > state.draw_ms_max then state.draw_ms_max = dt * 1000 end
-                state.nil_count = 0
-            else
-                state.decode_fail = state.decode_fail + 1
-                if opts.debug then print("Decode failed frame " .. state.frame .. ": " .. tostring(err)) end
-            end
-
-            -- 与上游一致：每帧起一个定时器作为节拍，同时把执行权让给其它协程
-            if timer_id then
-                repeat
-                    local ev, id = os.pullEvent("timer")
-                until id == timer_id or not state.running
-            end
-            timer_id = os.startTimer(frame_delay)
-        else
-            state.skipped = state.skipped + 1
-            state.nil_count = state.nil_count + 1
-            if state.nil_count >= 5 then
-                state.running = false
-                state.stop_reason = "starvation"
-                break
-            end
-            sleep(0.5)
-            timer_id = os.startTimer(frame_delay)
-        end
-
-        if state.frame >= total_frames then
-            state.running = false
-            state.stop_reason = "finished"
-            break
-        end
-        state.frame = state.frame + 1
+    local ok, err = http.request({
+        url = fullURL,
+        headers = headers,
+        binary = true,
+        method = "GET",
+        redirect = true,
+        timeout = opts.timeout or 20,
+    })
+    if not ok then
+        return nil, tostring(err)
     end
+    meta.token = token
+    inflight[token] = meta
+    inflightCount = inflightCount + 1
+    return token
 end
 
--- ---------------------------------------------------------------------
--- 缓存协程（上游的 cacheAhead：保持当前帧后 20 秒的窗口）
--- ---------------------------------------------------------------------
-local function cacheAhead()
+-- 缓存窗口内待取的批次（队列）
+local pendingBatches = {}
+
+local function buildHeaders(byteStart, byteLen, extra)
+    local h = {}
+    if extra then
+        for k, v in pairs(extra) do h[k] = v end
+    end
+    h["Accept-Encoding"] = "identity"
+    if byteStart then
+        if byteLen and byteLen > 0 then
+            h["Range"] = ("bytes=%d-%d"):format(byteStart, byteStart + byteLen - 1)
+        else
+            h["Range"] = ("bytes=%d-"):format(byteStart)
+        end
+    end
+    return h
+end
+
+-- 把索引解析出的条目转成帧并塞进缓存
+local function absorbFrames(first, entries, blob, pakStart, pakLen)
+    if not blob or #blob < pakLen then return 0 end
+    local n = 0
+    for k, e in ipairs(entries) do
+        local rel = e.offset - pakStart
+        if rel < 0 or rel + e.length > #blob then break end
+        local frame = blob:sub(rel + 1, rel + e.length)
+        if #frame ~= e.length then break end
+        if not fsrc:_looks_valid(frame) then break end
+        fsrc.cache[first + k - 1] = frame
+        n = n + 1
+    end
+    if n > 0 then
+        local lo = first
+        local hi = first + n - 1
+        if not fsrc.cache_lo or lo < fsrc.cache_lo then fsrc.cache_lo = lo end
+        if not fsrc.cache_hi or hi > fsrc.cache_hi then fsrc.cache_hi = hi end
+        fsrc:_trim_cache()
+    end
+    return n
+end
+
+-- 补满缓存窗口
+local function pumpCache()
     local window_frames = fps * CACHE_WINDOW_SECONDS
-    while state.running do
-        local cursor = state.frame
-        local limit = math.min(state.frame + window_frames - 1, total_frames)
-        local got = 0
-        while cursor <= limit and state.running do
-            if fsrc.cache[cursor] then
+    local limit = math.min(state.frame + window_frames - 1, total_frames)
+    local cursor = state.frame
+
+    while cursor <= limit and inflightCount < MAX_INFLIGHT do
+        if fsrc.cache[cursor] then
+            cursor = cursor + 1
+        else
+            -- 找这批的索引区间
+            local entries = fsrc.index[cursor]
+            if entries then
+                local pakStart = entries.offset
+                startRequest(fsrc.pak_url, buildHeaders(pakStart, entries.length), {
+                    kind = "frame",
+                    first = cursor,
+                    entries = { entries },
+                    pakStart = pakStart,
+                    pakLen = entries.length,
+                })
                 cursor = cursor + 1
             else
+                -- 索引缺失：一次取 BATCH_SIZE 条
                 local n = math.min(BATCH_SIZE, limit - cursor + 1)
-                local frames, covered, err = fsrc:fetch(cursor, n)
-                if not frames then
-                    if opts.debug then print("[E] " .. cursor .. " " .. tostring(err)) end
-                    sleep(0.3)
-                    break
-                end
-                got = got + covered
-                cursor = cursor + covered
+                startRequest(fsrc.idx_url, buildHeaders((cursor - 1) * 12, n * 12), {
+                    kind = "index",
+                    first = cursor,
+                    count = n,
+                })
+                cursor = cursor + n
             end
         end
-        if got == 0 then sleep(0.1) end
     end
 end
 
-local function audioLoop()
-    if audio_engine ~= "range" or not audio_player then
-        while state.running do sleep(1) end
+-- 处理一个 http 结果
+local function handleResult(token, handle)
+    local meta = inflight[token]
+    if not meta then
+        pcall(function() handle.close() end)
         return
     end
-    audio_player:run()
-end
+    inflight[token] = nil
+    inflightCount = inflightCount - 1
 
--- ---------------------------------------------------------------------
--- HUD（上游 debug 格式：帧进度 | 平均FPS | 最低FPS | 分辨率 | ID）
--- ---------------------------------------------------------------------
-local function hudLoop()
-    while state.running do
-        local now = os.clock()
-        local dt = now - state.last_stat
-        if dt >= 1.0 then
-            state.fps_display = state.drawn / dt
-            state.latency_display = state.draw_samples > 0
-                and (state.draw_ms_sum / state.draw_samples) or 0
-            state.drawn = 0
-            state.draw_ms_sum = 0
-            state.draw_samples = 0
-            state.last_stat = now
+    local code, body
+    pcall(function() code = select(1, handle.getResponseCode()) end)
+    pcall(function() body = handle.readAll() end)
+    pcall(function() handle.close() end)
+
+    if not body or (code ~= 200 and code ~= 206) then
+        if opts.debug then
+            print(("[E] %s code=%s"):format(tostring(meta.kind), tostring(code)))
+        end
+        return
+    end
+
+    if meta.kind == "index" then
+        local entries = framesource.parse_index(body)
+        if #entries == 0 then return end
+        for i, e in ipairs(entries) do
+            fsrc.index[meta.first + i - 1] = e
+        end
+        if not fsrc.index_lo or meta.first < fsrc.index_lo then fsrc.index_lo = meta.first end
+        local hi = meta.first + #entries - 1
+        if not fsrc.index_hi or hi > fsrc.index_hi then fsrc.index_hi = hi end
+
+        -- 立刻接着取这批的数据
+        local s = entries[1].offset
+        local last = entries[#entries]
+        local len = (last.offset + last.length) - s
+        if len > 0 and inflightCount < MAX_INFLIGHT then
+            startRequest(fsrc.pak_url, buildHeaders(s, len), {
+                kind = "frame",
+                first = meta.first,
+                entries = entries,
+                pakStart = s,
+                pakLen = len,
+            })
         end
 
-        local buffered = 0
-        for _ in pairs(fsrc.cache) do buffered = buffered + 1 end
+    elseif meta.kind == "frame" then
+        local n = absorbFrames(meta.first, meta.entries, body, meta.pakStart, meta.pakLen)
+        fsrc.stats.bytes = fsrc.stats.bytes + #body
+        if n > 0 then fsrc.cache_hits = (fsrc.cache_hits or 0) + n end
 
-        if opts.debug then
-            -- DirectGPU 的 drawText 是 (id, text, x, y, r,g,b)
-            -- tm_gpu 的是 (x, y, text, colour)，renderer 已统一
-            rend:text(1, 1, ("%d/%d A:%d(%dms) B:%d S:%d")
-                :format(state.frame, total_frames,
-                    math.floor(state.fps_display),
-                    math.floor(state.latency_display),
-                    buffered, state.skipped))
-            rend:text(1, 12, ("t=%s/%s %dx%d")
-                :format(util.hms(video_clock()), util.hms(duration), frame_w, frame_h))
-            if backend_kind == "tm_gpu" then
-                pcall(function() gpu.sync() end)
-            else
-                pcall(function() gpu.updateDisplay(rend.display_id) end)
-            end
-            sleep(0.5)
-        else
-            -- 上游非 debug 也在左上角画 ID
-            rend:text(2, 2, tostring(manifest.name or "ccvp"))
-            sleep(1)
+    elseif meta.kind == "audio" then
+        if audio_player and audio_player.absorb then
+            audio_player:absorb(meta.request, body)
         end
     end
 end
+
+-- 画一帧
+local function drawFrame(n)
+    local data = fsrc.cache[n]
+    if not data then return false end
+    -- 用毫秒时间源：os.clock 精度 50ms，对单帧绘制耗时的测量毫无意义
+    local t0 = clock.millis()
+    local ok, err = rend:present(data)
+    local dtMs = clock.millis() - t0
+    fsrc.cache[n] = nil
+
+    if ok then
+        state.drawn = state.drawn + 1
+        state.draw_ms_sum = state.draw_ms_sum + dtMs
+        state.draw_samples = state.draw_samples + 1
+        if dtMs > state.draw_ms_max then state.draw_ms_max = dtMs end
+        state.nil_count = 0
+        return true
+    end
+    state.decode_fail = state.decode_fail + 1
+    if opts.debug then
+        print("Decode failed frame " .. n .. ": " .. tostring(err))
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------
+-- 主事件循环
+-- ---------------------------------------------------------------------
+local frame_timer = os.startTimer(frame_delay())
+local hud_timer = os.startTimer(0.5)
+local audio_timer = nil
+if audio_engine == "range" and audio_player then
+    audio_timer = os.startTimer(0)
+end
+
+local ok, err = pcall(function()
+    while state.running do
+        local ev, a, b = os.pullEvent()
+
+        if ev == "timer" and a == frame_timer then
+            -- 到点：决定画哪一帧
+            local target = util.timeToFrame(video_clock(), fps)
+            if target > total_frames then
+                state.running = false
+                state.stop_reason = "finished"
+                break
+            end
+            if target < 1 then target = 1 end
+
+            -- 追帧：落后超过 3 帧直接跳
+            if target > state.frame + 3 then
+                state.skipped = state.skipped + (target - state.frame)
+                state.frame = target
+            end
+
+            if drawFrame(state.frame) then
+                if state.frame < total_frames then
+                    state.frame = state.frame + 1
+                end
+            else
+                state.skipped = state.skipped + 1
+                state.nil_count = state.nil_count + 1
+                if state.nil_count >= 20 then
+                    state.running = false
+                    state.stop_reason = "starvation"
+                    break
+                end
+            end
+
+            pumpCache()
+            frame_timer = os.startTimer(frame_delay())
+
+        elseif ev == "timer" and a == hud_timer then
+            -- HUD 每秒刷新
+            local now = clock.seconds()
+            local dt = now - state.last_stat
+            if dt >= 1.0 then
+                state.fps_display = state.drawn / dt
+                state.latency_display = state.draw_samples > 0
+                    and (state.draw_ms_sum / state.draw_samples) or 0
+                state.drawn = 0
+                state.draw_ms_sum = 0
+                state.draw_samples = 0
+                state.last_stat = now
+            end
+            if opts.debug then
+                local buffered = 0
+                for _ in pairs(fsrc.cache) do buffered = buffered + 1 end
+                rend:text(1, 1, ("%d/%d A:%d(%dms) B:%d S:%d")
+                    :format(state.frame, total_frames,
+                        math.floor(state.fps_display),
+                        math.floor(state.latency_display),
+                        buffered, state.skipped))
+                rend:text(1, 12, ("t=%s/%s %dx%d")
+                    :format(util.hms(video_clock()), util.hms(duration), frame_w, frame_h))
+                if backend_kind == "tm_gpu" then
+                    pcall(function() gpu.sync() end)
+                else
+                    pcall(function() gpu.updateDisplay(rend.display_id) end)
+                end
+            else
+                rend:text(2, 2, tostring(manifest.name or "ccvp"))
+            end
+            hud_timer = os.startTimer(0.5)
+
+        elseif ev == "timer" and audio_timer and a == audio_timer then
+            -- 音频：按时间窗口拉 DFPWM（单窗口在飞）
+            if audio_player and audio_player.pump then
+                local req = audio_player:pump()
+                if req then
+                    local h = {}
+                    h["Accept-Encoding"] = "identity"
+                    h["Range"] = ("bytes=%d-%d"):format(req.start, req.start + req.length - 1)
+                    startRequest(req.track.url, h, {
+                        kind = "audio",
+                        request = req,
+                    })
+                end
+            end
+            audio_timer = os.startTimer(0.05)
+
+        elseif ev == "http_success" then
+            local token = tostring(a or ""):match("_ccvp=(%d+)")
+            if token and b then
+                handleResult(tonumber(token), b)
+                pumpCache()
+            else
+                pcall(function() b.close() end)
+            end
+
+        elseif ev == "http_failure" then
+            local token = tostring(a or ""):match("_ccvp=(%d+)")
+            if token then
+                local meta = inflight[tonumber(token)]
+                if meta then
+                    inflight[tonumber(token)] = nil
+                    inflightCount = inflightCount - 1
+                end
+            end
+            pumpCache()
+
+        elseif ev == "terminate" or ev == "ccvp_stop" then
+            state.running = false
+            state.stop_reason = "terminated"
+            break
+        end
+    end
+end)
 
 -- ---------------------------------------------------------------------
 -- 启动
@@ -1076,15 +1250,13 @@ end
 
 print("Starting playback (FPS: " .. fps .. ")")
 
-local ok, err = pcall(function()
-    parallel.waitForAny(renderVideo, cacheAhead, audioLoop, hudLoop)
-end)
+state.running = true
 
 state.running = false
 if audio_player then audio_player:stop() end
 if speakerlib_id then os.queueEvent("speakerlib_stop", speakerlib_id) end
 
-local elapsed = os.clock() - t_start
+local elapsed = clock.seconds() - t_start
 
 print("")
 if not ok then

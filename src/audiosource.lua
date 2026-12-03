@@ -218,6 +218,10 @@ function Player:feed_window(t0, dur)
 end
 
 --- 播放协程主体：按窗口循环拉取并喂给扬声器
+---
+--- 注意：这是**阻塞式**写法，内部用 http.get 拉窗口。
+--- 在单一事件循环的架构里不要用它（会与主循环抢事件），
+--- 改用 pump() + absorb()。
 function Player:run()
     self.running = true
     local t = self.start_time
@@ -249,6 +253,101 @@ end
 
 function Player:stop()
     self.running = false
+end
+
+-- ======================================================================
+-- 事件循环版：pump + absorb
+-- ======================================================================
+-- 单协程事件循环里不能阻塞等 HTTP，所以拆成两步：
+--   pump()   根据播放进度决定要哪个窗口，把请求交给调用方发起
+--   absorb() 拿到响应后解码并推给扬声器
+-- 调用方负责用 http.request 发起、在 http_success 里调 absorb。
+
+--- 初始化事件循环模式的字段
+function Player:_ensureLoop()
+    if self._loopReady then return end
+    self._loopReady = true
+    self.nextTime = self.start_time   -- 下一个要拉的窗口起点
+    self.inflightTime = nil           -- 正在飞的窗口起点
+    self.pendingCount = 0
+    self.decoders = self.decoders or {}
+end
+
+--- 请求下一个音频窗口。
+--- 返回 {url=, start=, length=, group=, t0=} 或 nil（不忙/已完成）
+---
+--- 注意：多条轨道时每次只返回一条，调用方循环调用直到 nil。
+function Player:pump()
+    self:_ensureLoop()
+    if self.finished or self.pendingCount > 0 then return nil end
+
+    local group, track = nil, nil
+    for g, t in pairs(self.active) do
+        group, track = g, t
+        break
+    end
+    if not group then
+        self.finished = true
+        return nil
+    end
+
+    local bps = track.bps or M.BYTES_PER_SECOND
+    local start = math.floor(self.nextTime * bps)
+    local length = math.floor(self.window_seconds * bps)
+    if length <= 0 then
+        self.finished = true
+        return nil
+    end
+
+    if track.size and start >= track.size then
+        self.finished = true
+        return nil
+    end
+
+    self.inflightTime = self.nextTime
+    self.pendingCount = self.pendingCount + 1
+    return {
+        group = group,
+        track = track,
+        t0 = self.nextTime,
+        start = start,
+        length = length,
+    }
+end
+
+--- 把 pump 返回的窗口对应的响应数据解码并推给扬声器。
+--- request = pump() 的返回值，data = 原始 DFPWM 字节
+function Player:absorb(request, data)
+    self.pendingCount = math.max(0, (self.pendingCount or 1) - 1)
+    if not request or not data or #data == 0 then
+        self.finished = true
+        return 0
+    end
+
+    local bps = (request.track and request.track.bps) or M.BYTES_PER_SECOND
+
+    -- 把这条轨的所有窗口数据都喂进去（多轨时逐条处理）
+    for group, track in pairs(self.active) do
+        local decoder = self.decoders[group]
+        if not decoder then
+            decoder = require("cc.audio.dfpwm").make_decoder()
+            self.decoders[group] = decoder
+        end
+        local pcm = decoder(data)
+        local list = pick_speakers(self, group)
+        local i = 1
+        while i <= #pcm do
+            local stop = math.min(i + M.MAX_SAMPLES_PER_PLAY - 1, #pcm)
+            local slice = {}
+            for j = i, stop do slice[#slice + 1] = pcm[j] end
+            push_pcm(list, slice)
+            i = stop + 1
+        end
+    end
+
+    self.bytes_fed = self.bytes_fed + #data
+    self.nextTime = (self.inflightTime or self.nextTime) + #data / bps
+    return #data
 end
 
 M.Player = Player

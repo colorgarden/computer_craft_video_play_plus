@@ -6,8 +6,8 @@
   "files": [
     {
       "path": "audiosource.lua",
-      "size": 8325,
-      "sha1": "75cbbeea2271d875fa2f0efe6703fdcf21210a33"
+      "size": 11678,
+      "sha1": "36607d94287df5699afa1feda4600435785dd226"
     },
     {
       "path": "bilibili.lua",
@@ -15,9 +15,14 @@
       "sha1": "19275204a1e338968f8955ab85450a7a39c2eae0"
     },
     {
+      "path": "clock.lua",
+      "size": 2439,
+      "sha1": "91ec0f0fbcab4d2c684c6a78b841116f8d46e681"
+    },
+    {
       "path": "framesource.lua",
-      "size": 7894,
-      "sha1": "aa7783f9a4edb8dcf6aaa794478c3fabcf95136b"
+      "size": 11758,
+      "sha1": "46bf7c24a12d59f67e37a8ea0a9be44075f2b1d6"
     },
     {
       "path": "logo.lua",
@@ -31,18 +36,18 @@
     },
     {
       "path": "play.lua",
-      "size": 41594,
-      "sha1": "2afe49705cc060360e07d2a10635a9516ab675a6"
+      "size": 47526,
+      "sha1": "1df3baffc3f121c0c8422612c79a00b7786f1efa"
     },
     {
       "path": "rangehttp.lua",
-      "size": 9999,
-      "sha1": "ea87ac137d5b3a68e93496b6fd3b0fb96769bec9"
+      "size": 12554,
+      "sha1": "6d3bae06062c2eaa97c673b4d6d2a3e03ea100a1"
     },
     {
       "path": "renderer.lua",
-      "size": 8865,
-      "sha1": "bdbc7abbcad0dc3108f60ac3d293d4b5c5abee38"
+      "size": 9050,
+      "sha1": "d1099f3c2fdee1b5bc87f27c8692371743840b02"
     },
     {
       "path": "util.lua",
@@ -61,5 +66,5 @@
       "url": "https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua"
     }
   ],
-  "total_bytes": 117502
+  "total_bytes": 135830
 }

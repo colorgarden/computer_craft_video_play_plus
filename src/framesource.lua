@@ -200,6 +200,109 @@ function FrameSource:fetch(first, count)
     return frames, covered
 end
 
+--- 并行预取多批帧。
+---
+--- batches = { {first=, count=}, ... }
+--- 返回 (填充帧数, 失败批次数, err)
+---
+--- 实现：先把所有批次的索引区间并行取回（一次 http.request 一批），
+--- 解析出各自的 pak 区间后再并行取数据。两轮并行，请求数 = 2 × 批次数，
+--- 但墙钟时间约为「最慢的一个」而不是「全部之和」。
+---
+--- 注意：本函数内部自己收 http 事件，调用期间不能有其它协程等待事件
+--- （预缓存阶段满足这个条件）。
+function FrameSource:fetch_multi(batches)
+    if #batches == 0 then return 0, 0, nil end
+
+    local retries = self.retries
+
+    for attempt = 1, retries do
+        -- ---- 第一轮：并行取所有索引区间 ----
+        local idxWindows = {}
+        for _, b in ipairs(batches) do
+            idxWindows[#idxWindows + 1] = { (b.first - 1) * RECORD, b.count * RECORD }
+        end
+
+        local idxResults = rangehttp.fetch_batch(self.idx_url, idxWindows, {
+            timeout = self.timeout,
+        })
+        self.stats.idx = self.stats.idx + #idxWindows
+
+        -- 解析每批的索引，算出 pak 窗口
+        local plans = {}   -- {first=, entries=, pakStart=, pakLen=}
+        for i, b in ipairs(batches) do
+            local r = idxResults[i]
+            local ok = r and r.body and (r.code == 206 or r.code == 200)
+            if ok then
+                local entries = M.parse_index(r.body)
+                if #entries > 0 then
+                    local s = entries[1].offset
+                    local last = entries[#entries]
+                    local e = last.offset + last.length
+                    plans[#plans + 1] = {
+                        first = b.first,
+                        entries = entries,
+                        pakStart = s,
+                        pakLen = e - s,
+                    }
+                end
+            end
+        end
+
+        if #plans > 0 then
+            -- ---- 第二轮：并行取 pak 数据 ----
+            local pakWindows = {}
+            for i, p in ipairs(plans) do
+                pakWindows[i] = { p.pakStart, p.pakLen }
+            end
+            local pakResults = rangehttp.fetch_batch(self.pak_url, pakWindows, {
+                timeout = self.timeout,
+            })
+            self.stats.pak = self.stats.pak + #pakWindows
+
+            local filled, failed = 0, 0
+            for i, p in ipairs(plans) do
+                local r = pakResults[i]
+                local blob = r and r.body
+                if not blob or #blob < p.pakLen then
+                    failed = failed + 1
+                else
+                    self.stats.bytes = self.stats.bytes + #blob
+                    for k, e in ipairs(p.entries) do
+                        local rel = e.offset - p.pakStart
+                        local frame = blob:sub(rel + 1, rel + e.length)
+                        if #frame ~= e.length or not self:_looks_valid(frame) then
+                            break
+                        end
+                        local frameNo = p.first + k - 1
+                        self.cache[frameNo] = frame
+                        filled = filled + 1
+                    end
+                end
+            end
+
+            -- 更新缓存区间
+            for _, p in ipairs(plans) do
+                local lo = p.first
+                local hi = p.first + #p.entries - 1
+                if not self.cache_lo or lo < self.cache_lo then self.cache_lo = lo end
+                if not self.cache_hi or hi > self.cache_hi then self.cache_hi = hi end
+            end
+            self:_trim_cache()
+
+            if filled > 0 then
+                return filled, failed, nil
+            end
+        end
+
+        if attempt < retries then
+            sleep(0.3 * attempt)
+        end
+    end
+
+    return 0, #batches, "所有批次都失败"
+end
+
 --- 校验帧魔数（按 manifest 声明的格式）
 function FrameSource:_looks_valid(frame)
     if self.format == "jpg" then

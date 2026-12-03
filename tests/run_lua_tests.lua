@@ -104,28 +104,74 @@ check("timeToFrame 1s", util.timeToFrame(1, 20) == 21, util.timeToFrame(1, 20))
 check("bytes 表", #util.bytes("abc") == 3)
 
 -- ======================================================================
+print("\n[1b] clock —— 高精度时间源")
+local clock = require("clock")
+
+do
+    -- os.clock 在 CC 里是 clock*0.05，精度 50ms，对 20fps 完全不够。
+    -- 这里验证 clock.lua 走的是毫秒源且单调。
+    local t1 = clock.millis()
+    check("millis 是数字", type(t1) == "number", type(t1))
+    check("millis 量级正确（>1e12）", t1 > 1e12, t1)
+
+    -- 毫秒源必须能分辨 1 帧（50ms）内的差异
+    local sw = clock.stopwatch()
+    mock.advance(0.02)
+    local d = sw()
+    check("能测出 20ms 差异", math.abs(d - 0.02) < 0.005, d)
+end
+
+do
+    -- 时间倒退（NTP 校时）时不能返回更小的值
+    clock._setSource(function() return 1000 end)
+    local a = clock.millis()
+    clock._setSource(function() return 500 end)   -- 倒退
+    local b = clock.millis()
+    check("单调：倒退被补偿", b >= a, tostring(a) .. " -> " .. tostring(b))
+    clock._setSource(nil)
+end
+
+-- ======================================================================
 print("\n[2] rangehttp —— Range 语义")
 local rangehttp = require("rangehttp")
 install_resources(50)
 
--- 回归 1：CC:T 的 http.request 是异步的，返回 true 而不是 handle。
--- 回归 2：http.get 会丢弃所有 URL 不匹配的事件，并发调用会死锁；
---         所以 rangehttp 必须串行化（见 rangehttp.lua 顶部的锁）。
+-- 回归：CC 的 HTTP 语义有两个坑，这里各测一次。
 do
+    -- 回归 1：http.request 是异步的，返回 true 而不是 handle
     local ret = http.request({ url = BASE .. "/frames.idx", headers = { Range = "bytes=0-11" } })
     check("http.request 返回 true（异步）", ret == true, tostring(ret))
-    local h = http._drain()
-    check("http._drain 拿到 handle", type(h) == "table")
+
+    local ev, url, h = os.pullEvent()
+    check("拉到一个 http_success 事件", ev == "http_success", tostring(ev))
+    check("事件带 URL", url ~= nil, tostring(url))
+    check("事件带 handle", type(h) == "table", type(h))
     if h then h.close() end
 
-    -- 并发应被 mock 检测出来（模拟真实 CC 的事件丢弃 → 死锁）
-    -- 用真实的 http.get 串行取两次，应该都成功
+    -- 回归 2：http.get 是同步的，能正确拿到 handle
     local h1 = http.get({ url = BASE .. "/frames.idx", headers = { Range = "bytes=0-11" } })
     local h2 = http.get({ url = BASE .. "/frames.pak", headers = { Range = "bytes=0-11" } })
     check("串行取两次 handle 都正常", h1 ~= nil and h2 ~= nil,
         tostring(h1) .. " / " .. tostring(h2))
     if h1 then h1.close() end
     if h2 then h2.close() end
+end
+
+-- 并行批量：两次窗口同时取，验证 fetch_batch 能收齐
+do
+    local windows = {
+        { 0, 12 },
+        { 12, 12 },
+        { 24, 12 },
+    }
+    local results = rangehttp.fetch_batch(BASE .. "/frames.idx", windows, { timeout = 5 })
+    check("fetch_batch 返回 3 项", #results == 3, #results)
+    local allOK = true
+    for i = 1, 3 do
+        local r = results[i]
+        if not r or not r.body or #r.body ~= 12 then allOK = false end
+    end
+    check("三窗口都拿到 12 字节", allOK)
 end
 
 do

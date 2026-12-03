@@ -1,20 +1,30 @@
---[[- rangehttp.lua —— 纯 CC:T 的 HTTP Range 客户端
+--[[- rangehttp.lua —— CC 端 HTTP Range 客户端（支持真并行）
 
-上游 `cc_big_http.lua` 只能「整文件分块下载」，本模块改成**任意字节窗口读取**，
-这是本项目「按帧 / 按时间取数据」的基础。
+CC 的 HTTP API 有两个坑：
 
-核心能力
---------
-* `get(url, {range={start,length}})`   读 [start, start+length) 字节，返回二进制串
-* `head(url)`                          只取响应头（1 字节探测），用于拿 Content-Range 总长
-* `probe(url)`                         返回 {size, acceptRanges, contentType, code}
-* 自动处理：206 / 200 回退 / 416 / If-Range / 断线重试 / 16MiB 响应上限
+  1. http.get(url)  —— 同步阻塞，内部
+         while true do
+             local ev, u, h = os.pullEvent()      -- 无 filter，会吃掉一切事件
+             if ev == "http_success" and u == url then return h end
+         end
+     两个协程同时调用 → 互相吃掉对方的 http_success → 死锁。
+     所以同步路径必须加锁串行。
 
-CC 限制
--------
-* 单次响应体上限 16MiB（AddressRule.MAX_DOWNLOAD），本模块默认单次窗口 1MiB，
-  并且拒绝超出 `MAX_WINDOW` 的请求，避免 "Response is too large"。
-* `http.request` 的 timeout 上限 60 秒，默认 30。
+  2. http.request(url) —— 异步，立即返回 true，结果以
+     http_success / http_failure 事件给出。可以同时发起很多个
+     （CoreConfig.httpMaxRequests = 16），只要由一个地方统一收事件。
+
+本模块两条路径：
+
+  * get(url, opts)                 单请求，内部串行（安全，慢）
+  * fetch_batch(url, windows, opts) 并行批量，用 http.request + 一个集中
+                                    收事件循环（快，最多 16 并发）
+
+并行路径的关键设计：
+- http_success 事件只带 URL，同 URL 的多个请求无法区分。
+  所以每个请求追加唯一查询参数 `_ccvp=<n>`，服务端忽略未知参数。
+- 收事件时**不加 filter**（os.pullEvent() 无参），这样不会误丢 http 事件。
+  调用方应确保这段期间没有其它协程依赖事件（预缓存阶段满足）。
 ]]
 
 local M = {}
@@ -24,34 +34,21 @@ local MAX_WINDOW = 4 * 1024 * 1024
 local DEFAULT_TIMEOUT = 20
 local DEFAULT_RETRIES = 3
 
--- CC 单次响应上限是 16MiB（AddressRule.MAX_DOWNLOAD），超过会报
--- "Response is too large"。需要整文件读取时回退到 cc_big_http（15MiB 分块拼装）。
+-- CC 单次响应上限 16MiB（AddressRule.MAX_DOWNLOAD）
 local CC_RESPONSE_LIMIT = 16 * 1024 * 1024
 
+-- CC 的 httpMaxRequests 默认 16。留 2 个余量避免和音频/状态查询抢。
+local MAX_PARALLEL = 14
+
 -- ======================================================================
--- 全局串行化锁
+-- 同步路径的串行锁
 -- ======================================================================
--- CC 的 http.get 内部是：
---     nativeHTTPRequest(...)
---     while true do
---         local ev, url, h = os.pullEvent()
---         if ev == "http_success" and url == _url then return h end
---         -- 其它事件全部丢弃
---     end
---
--- 这意味着**两个协程同时调用 http.get 必然互相吃掉对方的事件**，
--- 后者的 http_success 被前者丢弃，于是永久阻塞。
---
--- 本项目的 fetch 会同时被 cacheAhead 和 audio 播放协程调用，
--- 所以必须在应用层加锁：同一时刻只允许一个 http.get 在飞。
---
--- 用 _G 保存，避免 dofile / require 产生多份模块实例导致锁失效。
 local GLOBAL_LOCK_KEY = "__ccvp_http_lock"
-local held = _G[GLOBAL_LOCK_KEY] or false
 
 local function acquire()
     while _G[GLOBAL_LOCK_KEY] do
-        -- 让出执行权，等持锁者释放（sleep(0) 在 CC 里是标准让出方式）
+        -- 让出执行权（sleep 在协程里等价于 pullEvent("timer")，
+        -- 但同步路径本来就不与其它协程并发，安全）
         sleep(0)
     end
     _G[GLOBAL_LOCK_KEY] = true
@@ -61,42 +58,18 @@ local function release()
     _G[GLOBAL_LOCK_KEY] = false
 end
 
---- 在锁保护下执行 fn(...)，返回其全部返回值。
-function M.with_lock(fn, ...)
-    acquire()
-    local ok, a, b, c, d = pcall(fn, ...)
-    release()
-    if not ok then
-        return nil, nil, nil, tostring(a)
-    end
-    return a, b, c, d
+function M._lock_held()
+    return _G[GLOBAL_LOCK_KEY] == true
 end
 
-M._lock_held = function() return held end
-
-local big_http = nil
-do
-    local here = "/" .. fs.getDir(shell.getRunningProgram())
-    local path = here .. "/cc_big_http.lua"
-    if fs.exists(path) then
-        local ok, mod = pcall(dofile, path)
-        if ok and type(mod) == "table" and mod.get then
-            big_http = mod
-        end
-    end
-end
-M.big_http = big_http
-
-local function lower(s)
-    return (tostring(s or ""):gsub("%%", "%%"):lower())
-end
-
--- 响应头大小写不敏感查找
+-- ======================================================================
+-- 头部 / Range 解析
+-- ======================================================================
 local function hget(headers, name)
     if not headers then return nil end
     local want = name:lower()
     for k, v in pairs(headers) do
-        if lower(k) == want then
+        if tostring(k):lower() == want then
             return v
         end
     end
@@ -104,7 +77,6 @@ local function hget(headers, name)
 end
 M.hget = hget
 
--- 解析 "bytes 0-1023/65536"
 local function parse_content_range(value)
     if type(value) ~= "string" then return nil end
     local s, e, total = value:match("bytes%s+(%d+)%s*%-%s*(%d+)%s*/%s*(%d+)")
@@ -119,33 +91,141 @@ local function parse_content_range(value)
 end
 M.parse_content_range = parse_content_range
 
-local function read_and_close(handle)
-    local ok, data = pcall(function() return handle.readAll() end)
-    pcall(function() handle.close() end)
-    if not ok then return nil end
-    return data or ""
-end
-
---- 单次请求，返回 (body, code, headers, err)
-local function request_once(url, opts)
+-- ======================================================================
+-- 内部工具
+-- ======================================================================
+local function build_headers(opts, byteStart, byteLength)
     local headers = {}
     if type(opts.headers) == "table" then
         for k, v in pairs(opts.headers) do headers[k] = v end
     end
     -- 关掉压缩，否则 Range 的字节位置不可信
     headers["Accept-Encoding"] = "identity"
-    if opts.range then
-        local start = opts.range[1]
-        local length = opts.range[2]
-        if length and length > 0 then
-            headers["Range"] = ("bytes=%d-%d"):format(start, start + length - 1)
+    if byteStart then
+        if byteLength and byteLength > 0 then
+            headers["Range"] = ("bytes=%d-%d"):format(byteStart, byteStart + byteLength - 1)
         else
-            headers["Range"] = ("bytes=%d-"):format(start)
+            headers["Range"] = ("bytes=%d-"):format(byteStart)
         end
     end
     if opts.ifRange then
         headers["If-Range"] = tostring(opts.ifRange)
     end
+    return headers
+end
+
+local function read_handle(handle)
+    local code, rh
+    pcall(function() code = select(1, handle.getResponseCode()) end)
+    pcall(function()
+        local h = handle.getResponseHeaders()
+        if type(h) == "table" then rh = h end
+    end)
+    local okR, body = pcall(function() return handle.readAll() end)
+    pcall(function() handle.close() end)
+    if not okR then return nil, code, rh end
+    return body or "", code, rh
+end
+
+local function with_token(url, token)
+    local sep = url:find("?", 1, true) and "&" or "?"
+    return url .. sep .. "_ccvp=" .. tostring(token)
+end
+
+-- ======================================================================
+-- 并行批量：http.request + 集中收事件
+-- ======================================================================
+--- 并行取多个字节窗口。
+--- windows = { {start, len}, ... }
+--- 返回 results（与 windows 同序），每项 {body=, code=, headers=} 或 {error=}
+function M.fetch_batch(url, windows, opts)
+    opts = opts or {}
+    local n = #windows
+    if n == 0 then return {} end
+
+    local timeout = opts.timeout or DEFAULT_TIMEOUT
+    local redirect = opts.redirect ~= false
+
+    local results = {}
+    local pending = {}     -- token -> index
+    local inflight = 0
+    local cursor = 1
+    local tokenSeq = 0
+
+    -- 发起一个窗口的请求；返回 true 表示已成功入队
+    local function launch(i)
+        local w = windows[i]
+        local len = w[2]
+        if len and len > MAX_WINDOW then
+            results[i] = { error = ("window too large: %d > %d"):format(len, MAX_WINDOW) }
+            return false
+        end
+
+        tokenSeq = tokenSeq + 1
+        local token = tokenSeq
+        local full = with_token(url, token)
+        local headers = build_headers(opts, w[1], len)
+
+        local ok, err = http.request({
+            url = full,
+            headers = headers,
+            binary = true,
+            method = "GET",
+            redirect = redirect,
+            timeout = timeout,
+        })
+        if not ok then
+            results[i] = { error = tostring(err or "request failed") }
+            return false
+        end
+        pending[token] = i
+        inflight = inflight + 1
+        return true
+    end
+
+    -- 初始填满并发窗口
+    while cursor <= n and inflight < MAX_PARALLEL do
+        launch(cursor)
+        cursor = cursor + 1
+    end
+
+    -- 集中收事件。这里不加 filter：http_success/http_failure 都收，
+    -- 其它事件（timer 等）直接跳过——预缓存阶段没有别的协程依赖它们。
+    while inflight > 0 do
+        local ev, a, b = os.pullEvent()
+        if ev == "http_success" or ev == "http_failure" then
+            local token = a and tostring(a):match("_ccvp=(%d+)")
+            local idx = token and pending[tonumber(token)]
+            if idx then
+                pending[tonumber(token)] = nil
+                inflight = inflight - 1
+
+                if ev == "http_success" then
+                    local body, code, rh = read_handle(b)
+                    results[idx] = { body = body, code = code, headers = rh }
+                else
+                    results[idx] = { error = tostring(b or "http_failure") }
+                end
+
+                -- 有空位就继续发
+                if cursor <= n then
+                    launch(cursor)
+                    cursor = cursor + 1
+                end
+            end
+        end
+    end
+
+    return results
+end
+
+-- ======================================================================
+-- 同步单请求
+-- ======================================================================
+local function request_once(url, opts)
+    local byteStart = opts.range and opts.range[1] or nil
+    local byteLen = opts.range and opts.range[2] or nil
+    local headers = build_headers(opts, byteStart, byteLen)
 
     local request = {
         url = url,
@@ -156,11 +236,6 @@ local function request_once(url, opts)
         timeout = opts.timeout or DEFAULT_TIMEOUT,
     }
 
-    -- 关键：CC:T 的 http.request 是**异步**的，返回 true 而不是句柄；
-    -- 只有 http.get / http.post 会阻塞到 http_success 并返回 response handle。
-    --
-    -- 又因为 http.get 会丢弃所有 URL 不匹配的事件，多个协程并发调用会死锁，
-    -- 所以整个请求必须包在全局锁里（见文件顶部说明）。
     acquire()
     local handle, err = http.get(request)
     release()
@@ -169,17 +244,14 @@ local function request_once(url, opts)
         return nil, nil, nil, err or "request failed"
     end
 
-    local code, message = handle.getResponseCode()
-    local respHeaders = handle.getResponseHeaders and handle.getResponseHeaders() or {}
-    local body = read_and_close(handle)
+    local body, code, rh = read_handle(handle)
     if body == nil then
-        return nil, code, respHeaders, "read failed"
+        return nil, code, rh, "read failed"
     end
-    return body, code, respHeaders, message
+    return body, code, rh, nil
 end
 
---- 读取字节窗口。返回 (data, meta, err)
---- meta = {code=, total=, start=, length=, partial=}
+--- 读取字节窗口（同步）。返回 (data, meta, err)
 function M.get(url, opts)
     opts = opts or {}
     local range = opts.range
@@ -204,7 +276,6 @@ function M.get(url, opts)
                 partial = true,
             }
         elseif code == 200 then
-            -- 服务器忽略 Range，返回整个文件
             if not range then
                 return body, { code = code, total = #body, start = 0, length = #body, partial = false }
             end
@@ -213,7 +284,6 @@ function M.get(url, opts)
             if start == 0 and (not want or want >= #body) then
                 return body, { code = code, total = #body, start = 0, length = #body, partial = false }
             end
-            -- 只能自己截取
             local slice = body:sub(start + 1, want and (start + want) or #body)
             return slice, {
                 code = code, total = #body, start = start,
@@ -232,8 +302,7 @@ function M.get(url, opts)
     return nil, nil, lastErr
 end
 
---- 探测资源大小与能力。返回 (info, err)
---- info = {size=, acceptRanges=bool, contentType=, code=}
+--- 探测资源大小与能力
 function M.probe(url, opts)
     opts = opts or {}
     local body, code, headers, err = request_once(url, {
@@ -266,9 +335,9 @@ end
 M.DEFAULT_WINDOW = DEFAULT_WINDOW
 M.MAX_WINDOW = MAX_WINDOW
 M.CC_RESPONSE_LIMIT = CC_RESPONSE_LIMIT
+M.MAX_PARALLEL = MAX_PARALLEL
 
---- 整文件读取（自动超过 CC 上限时走 cc_big_http）。
---- 返回 (data, err)
+--- 整文件读取（超 CC 上限时回退 cc_big_http）
 function M.get_all(url, opts)
     opts = opts or {}
     local info, perr = M.probe(url, { timeout = opts.timeout, headers = opts.headers })
@@ -279,10 +348,17 @@ function M.get_all(url, opts)
         local data, _meta, err = M.get(url, { timeout = opts.timeout, headers = opts.headers })
         return data, err
     end
-    if not big_http then
+
+    local here = "/" .. fs.getDir(shell.getRunningProgram())
+    local path = here .. "/cc_big_http.lua"
+    if not fs.exists(path) then
         return nil, ("文件 %s 超过 16MiB 且缺少 cc_big_http.lua"):format(tostring(info.size))
     end
-    local handle, err = big_http.get(url, opts.headers, true)
+    local ok, mod = pcall(dofile, path)
+    if not ok or type(mod) ~= "table" or not mod.get then
+        return nil, "cc_big_http.lua 加载失败"
+    end
+    local handle, err = mod.get(url, opts.headers, true)
     if not handle then
         return nil, err or "cc_big_http 失败"
     end
