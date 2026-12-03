@@ -83,6 +83,7 @@ Pack options:
   -pix-fmt pal8         png 像素格式
   -fit pad              pad | fit | stretch
   -no-audio             不转音频
+-audio-src <path>    独立音频源（B 站 dash 音视频分离）
   -ffmpeg / -ffprobe
 `)
 }
@@ -199,6 +200,7 @@ func cmdPack(args []string) {
 	pixFmt := fs.String("pix-fmt", "pal8", "png 像素格式")
 	fit := fs.String("fit", "pad", "pad | fit | stretch")
 	noAudio := fs.Bool("no-audio", false, "不转音频")
+	audioSrc := fs.String("audio-src", "", "独立音频源（B 站 dash 音视频分离时用）")
 	ffmpeg := fs.String("ffmpeg", "", "ffmpeg 路径")
 	ffprobe := fs.String("ffprobe", "", "ffprobe 路径")
 	fs.Parse(args)
@@ -223,6 +225,7 @@ func cmdPack(args []string) {
 
 	runner := pack.NewRunner(pack.Options{
 		Input:       fs.Arg(0),
+		AudioInput:  *audioSrc,
 		OutDir:      *out,
 		Width:       *w,
 		Height:      *h,

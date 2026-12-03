@@ -83,6 +83,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type createRequest struct {
 	VideoURL  string `json:"video_url"`
 	URL       string `json:"url"` // 别名
+	// AudioURL 是独立音频源。B 站 dash 音视频分成两条 URL，
+	// video_url 只含视频轨；不给 audio_url 就转不出音频。
+	AudioURL  string `json:"audio_url"`
 	Width     int    `json:"w"`
 	Height    int    `json:"h"`
 	FPS       int    `json:"fps"`
@@ -129,6 +132,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 
 	opts := pack.Options{
 		Input:       src,
+		AudioInput:  req.AudioURL,
 		Width:       req.Width,
 		Height:      req.Height,
 		FPS:         req.FPS,

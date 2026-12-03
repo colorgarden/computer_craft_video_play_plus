@@ -400,6 +400,31 @@ func TestJobSignatureReuse(t *testing.T) {
 	if j3.ID == j1.ID {
 		t.Fatal("different params got same id")
 	}
+
+	// audio_url 必须参与签名：同一个视频换音轨是不同产物。
+	// 漏掉它会让后来「带音频」的请求复用之前「无音频」的任务，播放静音。
+	opts3 := opts
+	opts3.AudioInput = "https://example.com/a.m4s"
+	j4, reused4, err := mgr.Create(opts3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused4 {
+		t.Fatal("adding audio_url should not reuse the silent job")
+	}
+	if j4.ID == j1.ID {
+		t.Fatal("audio_url variant got same id as silent job")
+	}
+
+	// 同一个 audio_url 再次请求应复用
+	j5, reused5, err := mgr.Create(opts3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reused5 || j5.ID != j4.ID {
+		t.Fatalf("same audio_url should reuse: reused=%v id=%s vs %s",
+			reused5, j5.ID, j4.ID)
+	}
 }
 
 func TestIndexSliceJSON(t *testing.T) {

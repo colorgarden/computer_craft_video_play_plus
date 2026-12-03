@@ -133,8 +133,10 @@ func NewManager(root string, ttl time.Duration, maxJobs int, ffmpeg, ffprobe, yt
 
 // signature 由影响产物的参数决定。同样的参数复用同一个任务。
 func signature(o pack.Options) string {
-	key := fmt.Sprintf("%s|%d|%d|%d|%s|%d|%s|%s|%v",
-		o.Input, o.Width, o.Height, o.FPS, o.Format,
+	// AudioInput 必须参与签名：同一个视频配不同音轨（或没音轨）是不同的产物，
+	// 漏掉它会让后来「带音频」的请求错误复用之前「无音频」的任务。
+	key := fmt.Sprintf("%s|%s|%d|%d|%d|%s|%d|%s|%s|%v",
+		o.Input, o.AudioInput, o.Width, o.Height, o.FPS, o.Format,
 		o.JPEGQuality, o.PixFmt, o.Fit, o.WithAudio)
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:16])

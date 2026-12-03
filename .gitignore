@@ -12,3 +12,4 @@ __pycache__/
 *.pyc
 _t.txt
 _e.txt
+_t/

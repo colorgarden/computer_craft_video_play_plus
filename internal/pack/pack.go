@@ -27,6 +27,7 @@ const AudioBytesPerSecond = 6000
 // Options 是一次打包的参数。
 type Options struct {
 	Input       string            // 本地路径或 http(s) URL
+	AudioInput  string            // 独立音频源（B 站 dash 音视频分离）；空则用 Input 的音轨
 	OutDir      string            // 输出目录
 	Width       int               // 目标宽
 	Height      int               // 目标高
@@ -420,13 +421,28 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 	}
 
 	// ---- 音频 ----
+	// 音频源判定必须看 AudioInput：B 站 dash 的 video_url 是纯视频轨，
+	// probe.HasAudio 为 false，真正的音轨在 AudioInput 上。
+	audioSource := o.Input
+	audioAvailable := probe.HasAudio
+	if o.AudioInput != "" {
+		audioSource = o.AudioInput
+		audioAvailable = true
+	}
+	r.setProgress(func(p *Progress) { p.Audio = audioAvailable && o.WithAudio })
+
 	var audioTracks []string
-	if probe.HasAudio && o.WithAudio {
+	if audioAvailable && o.WithAudio {
 		r.setProgress(func(p *Progress) { p.Stage = "audio" })
-		audioTracks, err = r.transcodeAudio(ctx)
+		if o.AudioInput != "" {
+			r.log("音频源: 独立音轨（dash）")
+		}
+		audioTracks, err = r.transcodeAudio(ctx, audioSource)
 		if err != nil {
 			r.log("音频转码失败（继续）: %v", err)
 		}
+	} else if o.WithAudio {
+		r.log("源不含音轨且未提供 audio_url，产物无音频")
 	}
 
 	// ---- 清单 ----
@@ -529,7 +545,7 @@ func (r *Runner) transcodeVideo(ctx context.Context, w *FrameWriter, probe Probe
 	return nil
 }
 
-func (r *Runner) transcodeAudio(ctx context.Context) ([]string, error) {
+func (r *Runner) transcodeAudio(ctx context.Context, src string) ([]string, error) {
 	o := r.Opts
 	tracks := []struct {
 		name string
@@ -545,7 +561,7 @@ func (r *Runner) transcodeAudio(ctx context.Context) ([]string, error) {
 	for _, t := range tracks {
 		args := []string{"-hide_banner", "-nostdin", "-y"}
 		args = appendHeaderArgs(args, o.Headers)
-		args = append(args, "-i", o.Input, "-vn", "-sn", "-dn")
+		args = append(args, "-i", src, "-vn", "-sn", "-dn")
 		if t.af != "" {
 			args = append(args, "-af", t.af)
 		}
