@@ -1,0 +1,29 @@
+[Unit]
+Description=ccvp - ComputerCraft video streaming backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=colorgarden
+Group=colorgarden
+WorkingDirectory=/var/lib/ccvp
+ExecStart=/opt/ccvp/ccvp serve -addr :8437 -data /var/lib/ccvp/data -ttl 4h -max-jobs 32 -max-range 8388608
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ccvp
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+MemoryMax=3G
+TasksMax=512
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ccvp
+
+[Install]
+WantedBy=multi-user.target

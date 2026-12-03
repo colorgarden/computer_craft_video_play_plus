@@ -1,0 +1,14 @@
+# 构建产物（只匹配仓库根目录下的可执行文件，不影响 cmd/ccvp/ 目录）
+/ccvp
+/ccvp.exe
+/ccvp-linux-*
+/ccvp-darwin-*
+/ccvp-windows-*
+
+# 数据与临时
+/data/
+*.part
+__pycache__/
+*.pyc
+_t.txt
+_e.txt
