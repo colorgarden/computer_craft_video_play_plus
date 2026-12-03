@@ -384,6 +384,68 @@ do
         out:sub(1, 600))
 end
 
+print("\n[14] 清单 base 指向别的主机时必须用镜像")
+do
+    -- 真实场景：files.json 会同步到所有镜像，里面的 base 只能写一个地址
+    -- （通常是 GitHub）。从 Gitea 安装时，如果照抄清单的 base，
+    -- 文件还是会从 GitHub 拉，镜像就失效了。
+    local GH = "https://raw.githubusercontent.com/colorgarden/computer_craft_video_play_plus/main/src"
+    local GL = "https://git.liulikeji.cn/color_garden/computer_craft_video_play_plus/raw/branch/main/src"
+
+    mock.reset()
+    -- 只在 Gitea 上放文件，GitHub 全部 404
+    for name, body in pairs(FILES) do
+        mock.add_resource(GL .. "/" .. name, body)
+    end
+    local entries = {}
+    for name, body in pairs(FILES) do
+        entries[#entries + 1] = { path = name, size = #body }
+    end
+    -- 清单里的 base 故意写 GitHub
+    mock.add_resource(GL .. "/files.json", textutils.serializeJSON({
+        name = "ccvp", version = "2.0.0", base = GH, entry = "play.lua",
+        files = entries, dirs = {}, support = {},
+    }))
+
+    local ok, err, out = run_installer({ "-mirror", "liulikeji" })
+    check("跨源 base 不崩溃", ok, err)
+    check("提示改用镜像", out:find("manifest base points to another host") ~= nil,
+        out:sub(1, 500))
+    check("base 指向 Gitea 而非 GitHub",
+        out:find("base: " .. GL:gsub("%-", "%%-")) ~= nil and
+        out:find("base: " .. GH:gsub("%-", "%%-")) == nil,
+        out:sub(1, 700))
+    check("文件从 Gitea 取到", vfs["play.lua"] == FILES["play.lua"], vfs["play.lua"])
+end
+
+print("\n[15] 同源 base 时保留清单值")
+do
+    local GL = "https://git.liulikeji.cn/color_garden/computer_craft_video_play_plus/raw/branch/main/src"
+    local GL_SUB = "https://git.liulikeji.cn/color_garden/computer_craft_video_play_plus/raw/branch/v2/src"
+
+    mock.reset()
+    for name, body in pairs(FILES) do
+        mock.add_resource(GL_SUB .. "/" .. name, body)
+    end
+    local entries = {}
+    for name, body in pairs(FILES) do
+        entries[#entries + 1] = { path = name, size = #body }
+    end
+    -- 清单 base 与镜像同主机、不同路径（比如换了分支）
+    mock.add_resource(GL .. "/files.json", textutils.serializeJSON({
+        name = "ccvp", version = "2.0.0", base = GL_SUB, entry = "play.lua",
+        files = entries, dirs = {}, support = {},
+    }))
+
+    local ok, err, out = run_installer({ "-mirror", "liulikeji" })
+    check("同源 base 正常", ok, err)
+    check("没有触发跨源告警",
+        out:find("manifest base points to another host") == nil, out:sub(1, 400))
+    check("采用清单的 base（含 v2 路径）",
+        out:find("raw/branch/v2/src") ~= nil, out:sub(1, 700))
+    check("文件取到", vfs["play.lua"] == FILES["play.lua"], vfs["play.lua"])
+end
+
 -- ======================================================================
 print("\n" .. string.rep("=", 60))
 print(("通过 %d 项, 失败 %d 项"):format(pass, fail))

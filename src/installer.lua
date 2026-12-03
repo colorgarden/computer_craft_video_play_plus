@@ -312,12 +312,29 @@ end
 -- ---------------------------------------------------------------------
 -- 取清单（按镜像顺序尝试，第一个成功的就用）
 -- ---------------------------------------------------------------------
--- 关键点：清单里的 base 字段指向**该镜像自己的** raw 前缀。
--- GitHub 是 raw.githubusercontent.com/.../main/src，
--- Gitea 是 git.liulikeji.cn/.../raw/branch/main/src，两者路径格式不同，
--- 所以绝不能把 GitHub 的 base 硬套到 Gitea 上。
+-- 关键点：**文件必须从「取到清单的那个镜像」下载**，而不是清单里写的 base。
+--
+-- 原因：同一份 files.json 会同步到所有镜像，里面的 base 字段只能写一个地址
+-- （通常是主源 GitHub）。如果无脑用清单的 base，走 Gitea 镜像时还是会去
+-- GitHub 拉文件，镜像就白搭了。
+--
+-- 规则：
+--   1. -base 显式指定时，清单 base 与 -base 一致才用清单的（用户说了算）
+--   2. 否则一律用「当前正在用的镜像」的 base
+--   3. 只有清单 base 与当前镜像同源时才采用清单值（保持向后兼容）
 local manifest, manifest_base, used_mirror
 local attempts = resolve_mirrors()
+
+--- 判断两个 URL 是否同源（scheme + host）
+local function same_origin(a, b)
+    if type(a) ~= "string" or type(b) ~= "string" then return false end
+    local function origin(u)
+        local scheme, host = u:match("^(https?)://([^/]+)")
+        return scheme and host and (scheme .. "://" .. host) or nil
+    end
+    local oa, ob = origin(a), origin(b)
+    return oa ~= nil and oa == ob
+end
 
 for _, m in ipairs(attempts) do
     local url = m.base .. "/" .. MANIFEST_NAME
@@ -328,14 +345,21 @@ for _, m in ipairs(attempts) do
     if parsed and type(parsed.files) == "table" and #parsed.files > 0 then
         manifest = parsed
         used_mirror = m.name
-        -- 优先用清单声明的 base，但必须是 http(s) 地址；
-        -- 否则回落到当前镜像的 base，避免清单写死导致镜像失效。
+
         local declared = parsed.base
         if type(declared) == "string" and declared:match("^https?://") then
-            manifest_base = declared
+            if same_origin(declared, m.base) then
+                -- 清单 base 与当前镜像同源：用它（可能是镜像内的不同子路径）
+                manifest_base = declared
+            else
+                -- 跨源：忽略清单的 base，改用当前镜像，否则镜像失效
+                manifest_base = m.base
+                print(("  note: manifest base points to another host, using mirror instead"))
+            end
         else
             manifest_base = m.base
         end
+
         print(("  ok: %d files, mirror=%s"):format(#parsed.files, m.name))
         break
     end
