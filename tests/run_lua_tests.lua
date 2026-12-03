@@ -108,6 +108,18 @@ print("\n[2] rangehttp —— Range 语义")
 local rangehttp = require("rangehttp")
 install_resources(50)
 
+-- 回归：CC:T 的 http.request 是异步的，返回 true 而不是 handle。
+-- 如果 rangehttp 误用它，真实 CC 上会报
+-- "attempt to index local 'handle' (a boolean value)"，
+-- 而旧的 mock 把 request 做成同步，掩盖了这个 bug。
+do
+    local ret = http.request({ url = BASE .. "/frames.idx", headers = { Range = "bytes=0-11" } })
+    check("http.request 返回 true（异步）", ret == true, tostring(ret))
+    local h = http._drain()
+    check("http._drain 拿到 handle", type(h) == "table")
+    if h then h.close() end
+end
+
 do
     local data, meta, err = rangehttp.get(BASE .. "/frames.idx", { range = { 0, 12 } })
     check("单区间 206", data ~= nil, err)

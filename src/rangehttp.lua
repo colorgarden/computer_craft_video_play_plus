@@ -110,7 +110,11 @@ local function request_once(url, opts)
         timeout = opts.timeout or DEFAULT_TIMEOUT,
     }
 
-    local handle, err = http.request(request)
+    -- 关键：CC:T 的 http.request 是**异步**的，返回 true 而不是句柄；
+    -- 只有 http.get / http.post 会阻塞到 http_success 并返回 response handle。
+    -- 之前用 http.request 拿到 true 后当成 handle 用，就会报
+    -- "attempt to index local 'handle' (a boolean value)"。
+    local handle, err = http.get(request)
     if not handle then
         return nil, nil, nil, err or "request failed"
     end

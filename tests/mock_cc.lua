@@ -263,7 +263,33 @@ end
 
 http = {}
 
+-- CC:T 的 http.request 是异步的：立即返回 true，结果通过
+-- http_success / http_failure 事件给出。这里如实模拟，防止再出现
+-- 「把 true 当 handle 用」的 bug。
 function http.request(req_or_url, maybe_body, maybe_headers, maybe_binary)
+    local ok, err = pcall(do_request, req_or_url, maybe_body, maybe_headers, maybe_binary)
+    if not ok then
+        M.pending_failure = err
+        return false, tostring(err)
+    end
+    M.pending_success = err  -- do_request 返回 handle
+    return true
+end
+
+--- 同步取回上一次 http.request 的结果（供 mock 内部与测试用）
+function http._drain()
+    if M.pending_failure then
+        local e = M.pending_failure
+        M.pending_failure = nil
+        return nil, e
+    end
+    local h = M.pending_success
+    M.pending_success = nil
+    return h
+end
+
+--- 真正构造响应（原来的 request 逻辑）
+function do_request(req_or_url, maybe_body, maybe_headers, maybe_binary)
     local url, headers
     if type(req_or_url) == "table" then
         url = req_or_url.url
@@ -320,15 +346,18 @@ function http.request(req_or_url, maybe_body, maybe_headers, maybe_binary)
 end
 
 function http.get(url, headers, binary)
-    -- CC 的 http.get 也接受 {url=..., headers=...} 形式的表
+    -- CC 的 http.get 是同步的：接受表或字符串，阻塞到结果返回
     if type(url) == "table" then
-        return http.request(url)
+        http.request(url)
+        return http._drain()
     end
-    return http.request({ url = url, headers = headers, binary = binary })
+    http.request({ url = url, headers = headers, binary = binary })
+    return http._drain()
 end
 
 function http.post(url, body, headers)
-    return http.request({ url = url, headers = headers, method = "POST" })
+    http.request({ url = url, body = body, headers = headers, method = "POST" })
+    return http._drain()
 end
 
 -- ---------------------------------------------------------------------

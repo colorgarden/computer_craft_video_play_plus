@@ -5,10 +5,9 @@ __pycache__/
 *.pyc
 *.part
 out/
+_t.txt
+_e.txt
 server/ccvp
 server/ccvp.exe
-server/ccvp-linux-arm64
-server/ccvp-linux-amd64
-server/ccvp-darwin-arm64
-server/_t.txt
-server/_e.txt
+server/ccvp-linux-*
+deploy/ccvp.service.bak
