@@ -620,6 +620,67 @@ do
     check("识别为绘制受限", joined:find("draw%-limited") ~= nil, joined:sub(1, 400))
 end
 
+print("\n[11c] B 站 dash：audio_url 必须随请求发给后端")
+-- 真机症状：B 站视频完全没声音，后端日志显示「音频=false」。
+-- 原因：dash 的音视频是两条 URL，只发 video_url 就只有纯视频轨。
+do
+    local SRV = "http://ccvp.test5"
+    mock.reset()
+
+    -- 用桩替换 bilibili，返回分离的音视频两条 URL
+    package.loaded["bilibili"] = {
+        -- play.lua:351 先用 parse_url 判定输入是不是 B 站地址
+        parse_url = function() return { bvid = "BV1xx411c7mD" } end,
+        resolve = function()
+            return {
+                kind = "dash",
+                video_url = "https://cdn.example.com/v.m4s",
+                audio_url = "https://cdn.example.com/a.m4s",
+                title = "dash clip", quality_name = "360P",
+                width = 640, height = 360, duration = 5,
+            }
+        end,
+    }
+
+    mock.add_resource(SRV .. "/health", "ok")
+    mock.add_resource(SRV .. "/api/jobs", textutils.serializeJSON({
+        status = "success", job_id = "j5", cache_hit = false,
+    }))
+    mock.add_resource(SRV .. "/api/jobs/j5", textutils.serializeJSON({
+        job_id = "j5", status = "completed", frames_ready = 20,
+        format = "jpg", width = 64, height = 36, fps = FPS, duration = 1,
+        progress = { frames_total = 20 },
+    }))
+    local idx5, pak5, off5 = {}, {}, 0
+    for i = 1, 20 do
+        local jpeg = "\255\216" .. ("h%04d"):format(i) .. string.rep("\0", 20) .. "\255\217"
+        idx5[#idx5 + 1] = u64be(off5) .. u32be(#jpeg)
+        pak5[#pak5 + 1] = jpeg
+        off5 = off5 + #jpeg
+    end
+    mock.add_resource(SRV .. "/stream/j5/frames.idx", table.concat(idx5))
+    mock.add_resource(SRV .. "/stream/j5/frames.pak", table.concat(pak5))
+
+    local ok, err = run_play(
+        { "https://www.bilibili.com/video/BV1xx411c7mD", "-server", SRV }, "directgpu")
+    package.loaded["bilibili"] = nil
+
+    check("B 站 dash 模式正常", ok, err)
+
+    local jobBody = nil
+    for _, rec in ipairs(mock.request_log) do
+        local u = tostring(rec.url)
+        if u:find("/api/jobs", 1, true) and not u:find("/api/jobs/", 1, true) then
+            jobBody = rec.body
+        end
+    end
+    check("发出了 /api/jobs 请求", jobBody ~= nil, tostring(#mock.request_log))
+    check("请求体含 audio_url", jobBody ~= nil
+        and jobBody:find("audio_url", 1, true) ~= nil, tostring(jobBody))
+    check("audio_url 指向音轨", jobBody ~= nil
+        and jobBody:find("a%.m4s") ~= nil, tostring(jobBody))
+end
+
 -- ======================================================================
 os.clock = real_clock
 print("\n" .. string.rep("=", 60))

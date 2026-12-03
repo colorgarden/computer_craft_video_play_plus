@@ -249,6 +249,17 @@ function FrameSource:fetch_multi(batches)
             if ok then
                 local entries = M.parse_index(r.body)
                 if #entries > 0 then
+                    -- 同时写入 self.index：播放期间 pumpCache 需要靠它把
+                    -- 连续帧合并成一次请求；不写的话每个批次都要多跑一轮
+                    -- 索引请求，补帧吞吐直接减半。
+                    for k, e in ipairs(entries) do
+                        self.index[b.first + k - 1] = e
+                    end
+                    local idx_lo = b.first
+                    local idx_hi = b.first + #entries - 1
+                    if not self.index_lo or idx_lo < self.index_lo then self.index_lo = idx_lo end
+                    if not self.index_hi or idx_hi > self.index_hi then self.index_hi = idx_hi end
+
                     local s = entries[1].offset
                     local last = entries[#entries]
                     local e = last.offset + last.length

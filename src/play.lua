@@ -319,6 +319,7 @@ end
 local kind = nil          -- "task" | "video" | "pack"
 local task_id = nil
 local video_src = nil
+local audio_src = nil   -- B 站 dash 的独立音频轨（可为空）
 
 local function looks_like_task_id(s)
     -- 上游 task_id 是 uuid4 的前 8 位十六进制；
@@ -366,6 +367,13 @@ do
                 stream.height and (tostring(stream.width) .. "x" .. tostring(stream.height)) or ""))
             kind = "video"
             video_src = stream.video_url
+            -- B 站 dash 的音视频是**分开的两条 URL**：video_url 只是纯视频轨，
+            -- 里面没有音轨。必须把 audio_url 一起交给后端，否则后端 ffprobe
+            -- 得到「音频=false」，产出的 job 没有 audio.dfpwm，播放时必然静音。
+            audio_src = stream.audio_url
+            if audio_src and opts.audio_mode ~= "off" then
+                print("  audio track: separate dash stream")
+            end
 
         -- 3/4. URL 或本地路径：先看是不是静态包目录
         elseif has_manifest(input) then
@@ -453,6 +461,8 @@ elseif kind == "video" then
 
     local req_body = textutils.serializeJSON({
         video_url = video_src,
+        -- B 站 dash 的独立音频轨。后端会用第二条输入转 DFPWM。
+        audio_url = audio_src,
         w = want_w,
         h = want_h,
         fps = opts.fps or 20,
@@ -1089,6 +1099,11 @@ local function absorbFrames(first, entries, blob, pakStart, pakLen)
 end
 
 -- 补满缓存窗口
+--
+-- 效率关键：一定要把连续帧**合并成一个 Range 请求**。
+-- 早先的实现一次只请求一帧（40KB），10 帧就是 10 个请求，
+-- 每个请求一轮往返，补帧吞吐直接掉到个位数帧/秒 —— 播到中途必然饿死。
+-- 现在按「索引已知 + pak 内连续」聚合成一批，和预取用的是同一个思路。
 local function pumpCache()
     local window_frames = fps * CACHE_WINDOW_SECONDS
     local limit = math.min(state.frame + window_frames - 1, total_frames)
@@ -1098,20 +1113,9 @@ local function pumpCache()
         if fsrc.cache[cursor] then
             cursor = cursor + 1
         else
-            -- 找这批的索引区间
-            local entries = fsrc.index[cursor]
-            if entries then
-                local pakStart = entries.offset
-                startRequest(fsrc.pak_url, buildHeaders(pakStart, entries.length), {
-                    kind = "frame",
-                    first = cursor,
-                    entries = { entries },
-                    pakStart = pakStart,
-                    pakLen = entries.length,
-                })
-                cursor = cursor + 1
-            else
-                -- 索引缺失：一次取 BATCH_SIZE 条
+            local e1 = fsrc.index[cursor]
+            if not e1 then
+                -- 索引缺失：一次取 BATCH_SIZE 条（索引只有 12 字节/帧，很便宜）
                 local n = math.min(BATCH_SIZE, limit - cursor + 1)
                 startRequest(fsrc.idx_url, buildHeaders((cursor - 1) * 12, n * 12), {
                     kind = "index",
@@ -1119,6 +1123,30 @@ local function pumpCache()
                     count = n,
                 })
                 cursor = cursor + n
+            else
+                -- 索引已知：向后聚合尽可能多的「pak 内连续」帧
+                local group = { e1 }
+                local nextNo = cursor + 1
+                local endByte = e1.offset + e1.length
+                while nextNo <= limit and #group < BATCH_SIZE do
+                    if fsrc.cache[nextNo] then break end
+                    local e = fsrc.index[nextNo]
+                    if not e or e.offset ~= endByte then break end
+                    group[#group + 1] = e
+                    endByte = e.offset + e.length
+                    nextNo = nextNo + 1
+                end
+
+                local pakStart = e1.offset
+                local pakLen = endByte - pakStart
+                startRequest(fsrc.pak_url, buildHeaders(pakStart, pakLen), {
+                    kind = "frame",
+                    first = cursor,
+                    entries = group,
+                    pakStart = pakStart,
+                    pakLen = pakLen,
+                })
+                cursor = cursor + #group
             end
         end
     end

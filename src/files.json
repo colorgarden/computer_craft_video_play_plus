@@ -21,8 +21,8 @@
     },
     {
       "path": "framesource.lua",
-      "size": 12578,
-      "sha1": "4fa09339a0a679cd1a2f5ba790f6d0b1ab3ec187"
+      "size": 13262,
+      "sha1": "8055c4e01a11df5ea7eccc74108c4ecaa28783e7"
     },
     {
       "path": "logo.lua",
@@ -36,8 +36,8 @@
     },
     {
       "path": "play.lua",
-      "size": 58606,
-      "sha1": "f5b0624b87df9fdaca427ff2e541d1a6ca770f3f"
+      "size": 60268,
+      "sha1": "9b8262ffba4661ccc35c3894904a2f0e83f565af"
     },
     {
       "path": "rangehttp.lua",
@@ -66,5 +66,5 @@
       "url": "https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua"
     }
   ],
-  "total_bytes": 151457
+  "total_bytes": 153803
 }

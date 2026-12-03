@@ -434,7 +434,10 @@ function do_request(req_or_url, maybe_body, maybe_headers, maybe_binary)
         headers = maybe_headers or {}
     end
 
-    table.insert(M.request_log, { url = url, range = headers["Range"] })
+    -- 记录 body：POST /api/jobs 的请求体需要被测试检查（audio_url 等字段）
+    local body = nil
+    if type(req_or_url) == "table" then body = req_or_url.body else body = maybe_body end
+    table.insert(M.request_log, { url = url, range = headers["Range"], body = body })
 
     -- 去掉 rangehttp 追加的唯一标记 _ccvp=n（真实服务端会忽略未知参数）
     local stripped = url
