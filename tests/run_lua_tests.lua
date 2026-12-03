@@ -172,6 +172,27 @@ do
         if not r or not r.body or #r.body ~= 12 then allOK = false end
     end
     check("三窗口都拿到 12 字节", allOK)
+
+    -- 进度回调必须每个响应一次，且 done 单调递增到 n
+    local seen = {}
+    local results2 = rangehttp.fetch_batch(BASE .. "/frames.idx", windows, {
+        timeout = 5,
+        onProgress = function(done, total)
+            seen[#seen + 1] = { done, total }
+        end,
+    })
+    check("onProgress 被调用 3 次", #seen == 3, #seen)
+    local monotonic = true
+    for i, s in ipairs(seen) do
+        if s[1] ~= i or s[2] ~= 3 then monotonic = false end
+    end
+    check("onProgress done 从 1 递增到 n", monotonic)
+end
+
+-- 并发上限必须是安全值：CC 的 httpMaxRequests 是 16，超了会抛异常
+do
+    check("MAX_PARALLEL <= 16", rangehttp.MAX_PARALLEL <= 16, rangehttp.MAX_PARALLEL)
+    check("MAX_PARALLEL >= 2", rangehttp.MAX_PARALLEL >= 2, rangehttp.MAX_PARALLEL)
 end
 
 do

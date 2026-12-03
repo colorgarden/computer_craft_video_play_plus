@@ -656,6 +656,7 @@ local fsrc = framesource.new({
     format = frame_format,
 })
 
+print("Reading frame index...")
 local ready, rerr = fsrc:refresh()
 if not ready then
     print("Failed to read frame index: " .. tostring(rerr))
@@ -806,10 +807,16 @@ local PRECACHE_BUDGET = 3 * 1024 * 1024   -- 3 MiB，留足余量给后续缓冲
 local function estimate_frame_size()
     local probe = math.min(8, total_frames - start_frame + 1)
     if probe <= 0 then return 0 end
+    print("Sampling frame size...")
+    local t_s = clock.seconds()
     local frames = fsrc:fetch(start_frame, probe)
-    if not frames then return 0 end
+    if not frames then
+        print("[W] 采样失败，按 0 处理（不做字节预算裁剪）")
+        return 0
+    end
     local total = 0
     for i = 1, #frames do total = total + #frames[i] end
+    print(("  sampled %d frames in %.2fs"):format(#frames, clock.seconds() - t_s))
     return total / #frames
 end
 
@@ -841,26 +848,48 @@ for first = start_frame, start_frame + precache_frames - 1, BATCH_SIZE do
     }
 end
 
-print(("Pre-caching %d frames (%d batches, parallel)...")
-    :format(precache_frames, #batches))
+print(("Pre-caching %d frames (%d batches, %d parallel)...")
+    :format(precache_frames, #batches, rangehttp.MAX_PARALLEL))
 local t_pre = clock.seconds()
 local pre_fail = 0
 local pre_done = 0
+
+-- 进度输出：每收到一个响应就报一次。
+-- 这一步在真机上可能耗时几十秒，没有输出会让人以为卡死。
+local last_report = -1
+local phase_counts = { index = { 0, 0 }, data = { 0, 0 } }
+fsrc.onProgress = function(phase, done, total)
+    local c = phase_counts[phase]
+    if not c then return end
+    c[1], c[2] = done, total
+    -- 每 8 个报一次，减少刷屏
+    if done - last_report < 8 and done < total then return end
+    last_report = done
+    print(("  %s %d/%d  (%.1fs)")
+        :format(phase == "index" and "index" or "data ", done, total,
+            clock.seconds() - t_pre))
+end
 
 -- 并行预取。
 --
 -- CC 的 http.get 会丢弃所有不匹配的事件，多协程并发必然死锁；
 -- 但 http.request 是异步的，可以同时发起多个。framesource:fetch_multi
--- 用两轮 http.request（先索引、后数据）+ 一个集中收事件循环实现真并行，
--- 并发上限 14（CC 的 httpMaxRequests 是 16）。
+-- 用两轮 http.request（先索引、后数据）+ 一个集中收事件循环实现真并行。
 --
 -- 注意：这段期间不能有其它协程在等事件，所以放在播放循环之前。
-local filled, failed, merr = fsrc:fetch_multi(batches)
-pre_done = filled
-pre_fail = failed
-if merr then
-    print(("[E] %s"):format(tostring(merr)))
+local pre_ok, pre_err = pcall(function()
+    local filled, failed, merr = fsrc:fetch_multi(batches)
+    pre_done = filled
+    pre_fail = failed
+    if merr then
+        print(("[E] %s"):format(tostring(merr)))
+    end
+end)
+fsrc.onProgress = nil
+if not pre_ok then
+    print(("[E] precache crashed: %s"):format(tostring(pre_err)))
 end
+
 print(("  cached %d/%d (%d%%) %.1fs")
     :format(pre_done, precache_frames,
         math.floor(pre_done * 100 / math.max(1, precache_frames)),

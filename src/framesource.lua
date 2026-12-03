@@ -225,6 +225,11 @@ function FrameSource:fetch_multi(batches)
 
         local idxResults = rangehttp.fetch_batch(self.idx_url, idxWindows, {
             timeout = self.timeout,
+            onProgress = function(done, total)
+                if self.onProgress then
+                    self.onProgress("index", done, total)
+                end
+            end,
         })
         self.stats.idx = self.stats.idx + #idxWindows
 
@@ -257,6 +262,11 @@ function FrameSource:fetch_multi(batches)
             end
             local pakResults = rangehttp.fetch_batch(self.pak_url, pakWindows, {
                 timeout = self.timeout,
+                onProgress = function(done2, total2)
+                    if self.onProgress then
+                        self.onProgress("data", done2, total2)
+                    end
+                end,
             })
             self.stats.pak = self.stats.pak + #pakWindows
 

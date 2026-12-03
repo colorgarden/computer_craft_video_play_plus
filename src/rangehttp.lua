@@ -37,8 +37,10 @@ local DEFAULT_RETRIES = 3
 -- CC 单次响应上限 16MiB（AddressRule.MAX_DOWNLOAD）
 local CC_RESPONSE_LIMIT = 16 * 1024 * 1024
 
--- CC 的 httpMaxRequests 默认 16。留 2 个余量避免和音频/状态查询抢。
-local MAX_PARALLEL = 14
+-- CC 的 httpMaxRequests 默认 16。超过的请求会被排队（ResourceQueue）。
+-- 但并发太高会同时占满带宽、且集中收事件时要把每个响应 readAll 一遍，
+-- 所以默认取 6，兼顾并行收益与内存/带宽压力。
+local MAX_PARALLEL = 6
 
 -- ======================================================================
 -- 同步路径的串行锁
@@ -137,6 +139,7 @@ end
 -- ======================================================================
 --- 并行取多个字节窗口。
 --- windows = { {start, len}, ... }
+--- opts.onProgress(done, total) 每收到一个响应调一次（可选，用于打印进度）
 --- 返回 results（与 windows 同序），每项 {body=, code=, headers=} 或 {error=}
 function M.fetch_batch(url, windows, opts)
     opts = opts or {}
@@ -145,12 +148,15 @@ function M.fetch_batch(url, windows, opts)
 
     local timeout = opts.timeout or DEFAULT_TIMEOUT
     local redirect = opts.redirect ~= false
+    local onProgress = opts.onProgress
+    local maxParallel = opts.maxParallel or MAX_PARALLEL
 
     local results = {}
     local pending = {}     -- token -> index
     local inflight = 0
     local cursor = 1
     local tokenSeq = 0
+    local done = 0
 
     -- 发起一个窗口的请求；返回 true 表示已成功入队
     local function launch(i)
@@ -158,6 +164,8 @@ function M.fetch_batch(url, windows, opts)
         local len = w[2]
         if len and len > MAX_WINDOW then
             results[i] = { error = ("window too large: %d > %d"):format(len, MAX_WINDOW) }
+            done = done + 1
+            if onProgress then onProgress(done, n) end
             return false
         end
 
@@ -166,7 +174,10 @@ function M.fetch_batch(url, windows, opts)
         local full = with_token(url, token)
         local headers = build_headers(opts, w[1], len)
 
-        local ok, err = http.request({
+        -- http.request 在超出 CoreConfig.httpMaxRequests 时会**抛异常**
+        -- （HTTPAPI.java: "Too many ongoing HTTP requests"），不是返回 false。
+        -- 虽然有 ResourceQueue 排队，但异常路径必须兜住，否则整个批量会崩。
+        local okReq, okRes, err = pcall(http.request, {
             url = full,
             headers = headers,
             binary = true,
@@ -174,8 +185,16 @@ function M.fetch_batch(url, windows, opts)
             redirect = redirect,
             timeout = timeout,
         })
-        if not ok then
+        if not okReq then
+            results[i] = { error = "http.request 抛出: " .. tostring(okRes) }
+            done = done + 1
+            if onProgress then onProgress(done, n) end
+            return false
+        end
+        if not okRes then
             results[i] = { error = tostring(err or "request failed") }
+            done = done + 1
+            if onProgress then onProgress(done, n) end
             return false
         end
         pending[token] = i
@@ -184,7 +203,7 @@ function M.fetch_batch(url, windows, opts)
     end
 
     -- 初始填满并发窗口
-    while cursor <= n and inflight < MAX_PARALLEL do
+    while cursor <= n and inflight < maxParallel do
         launch(cursor)
         cursor = cursor + 1
     end
@@ -199,6 +218,7 @@ function M.fetch_batch(url, windows, opts)
             if idx then
                 pending[tonumber(token)] = nil
                 inflight = inflight - 1
+                done = done + 1
 
                 if ev == "http_success" then
                     local body, code, rh = read_handle(b)
@@ -206,6 +226,8 @@ function M.fetch_batch(url, windows, opts)
                 else
                     results[idx] = { error = tostring(b or "http_failure") }
                 end
+
+                if onProgress then onProgress(done, n) end
 
                 -- 有空位就继续发
                 if cursor <= n then
