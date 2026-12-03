@@ -43,6 +43,8 @@ end
 
 local FRAMES = 60
 local FPS = 20
+-- 模拟单帧绘制耗时（秒）。0 = 立即完成，0.2 = 真机 984x656 的实际水平。
+local SLOW_DRAW = 0
 local BASE = "http://test.local/demo"
 
 local function build()
@@ -102,6 +104,8 @@ local function make_gpu()
         end,
         drawImage = function(x, y, ref)
             gpu_calls.drawn = gpu_calls.drawn + 1
+            -- 可选：模拟真实解码/上传耗时，用于测「绘制太慢」的追帧行为
+            if SLOW_DRAW and SLOW_DRAW > 0 then mock.advance(SLOW_DRAW) end
         end,
         sync = function() gpu_calls.synced = gpu_calls.synced + 1 end,
         drawText = function(x, y, t, c)
@@ -573,6 +577,47 @@ do
     local joined = table.concat(out, "\n")
     check("没有误判为后端", joined:find("Detected ccvp backend") == nil, joined:sub(1, 300))
     check("读到静态 manifest", joined:find("static") ~= nil, joined:sub(1, 400))
+end
+
+-- ======================================================================
+print("\n[11] 慢绘制（每帧 200ms，超出 20fps 的 50ms 预算）")
+-- 真机现象：984x656 单帧绘制约 200ms，而 20fps 的帧预算是 50ms。
+-- 追帧逻辑会让 state.frame 一路甩到预取窗口之外，然后报
+-- "No available video data"。这里验证：不崩、不卡死，且诊断能区分
+-- 「绘制太慢」和「网络太慢」。
+do
+    mock.reset()
+    local total = 400
+    local pak, idx = {}, {}
+    local off = 0
+    for i = 1, total do
+        local png = "\137PNG\r\n\26\n" .. ("f%04d"):format(i) .. string.rep("\0", 30)
+        idx[#idx + 1] = u64be(off) .. u32be(#png)
+        pak[#pak + 1] = png
+        off = off + #png
+    end
+    mock.add_resource(BASE .. "/frames.idx", table.concat(idx))
+    mock.add_resource(BASE .. "/frames.pak", table.concat(pak))
+    mock.add_resource(BASE .. "/manifest.json", textutils.serializeJSON({
+        version = 1, name = "slow", fps = FPS, width = 64, height = 36,
+        frames = total, duration = total / FPS, frames_file = "frames", format = "png",
+    }))
+
+    SLOW_DRAW = 0.2
+    local ok, err, out = run_play({ BASE }, "tmgpu")
+    SLOW_DRAW = 0
+
+    check("慢绘制不崩溃", ok, err)
+    local joined = table.concat(out, "\n")
+    check("打印 Playback start 诊断", joined:find("Playback start:") ~= nil,
+        joined:sub(1, 300))
+    -- 关键断言：慢绘制时应该退化为「慢动作」并持续出画，
+    -- 而不是画一帧就停（真机曾出现只有 1 帧然后饿死）。
+    local drawn = tonumber(joined:match("Drawn: (%d+)"))
+    check("慢绘制仍在持续出画", drawn ~= nil and drawn >= 20, tostring(drawn))
+    -- 必须能自我诊断是「绘制受限」而不是笼统说网络慢
+    check("报告平均绘制耗时", joined:find("Draw: avg") ~= nil, joined:sub(1, 400))
+    check("识别为绘制受限", joined:find("draw%-limited") ~= nil, joined:sub(1, 400))
 end
 
 -- ======================================================================

@@ -68,6 +68,7 @@ Options:
     -t <sec>        从第 N 秒开始
     -fps <N>        请求后端打包的帧率（默认 20）
     -batch <N>      单次 Range 取帧数（默认 10）
+    -pack-size WxH  后端打包尺寸（默认跟随显示尺寸，如 320x180）
     -audio <mode>   speakerlib（默认）| range | off
     -page <N>       B 站分 P 序号
     -height <N>     B 站优先清晰度高度
@@ -164,6 +165,7 @@ Options:
   -audio <mode>    speakerlib (default) | range | off
   -fps <N>         Target fps for backend packing (default 20)
   -batch <N>       Frames per Range request (default 10)
+  -pack-size WxH   Backend packing size (default: display size, e.g. 320x180)
   -loop            Loop playback
   -help            Show this help
 ]]
@@ -230,6 +232,9 @@ do
             i = i + 1
         elseif a == "-batch" and nxt then
             opts.batch = math.max(1, math.min(32, tonumber(nxt) or 10))
+            i = i + 1
+        elseif a == "-pack-size" and nxt then
+            opts.pack_size = nxt
             i = i + 1
         elseif a == "-t" and nxt then
             opts.start = math.max(0, tonumber(nxt) or 0)
@@ -423,6 +428,27 @@ elseif kind == "video" then
         want_format = renderer.expected_format(pre_backend.kind)
         want_w, want_h = pre_backend.width, pre_backend.height
         pre_backend:teardown()
+    end
+
+    -- -pack-size WxH：控制后端打包尺寸，与显示尺寸解耦。
+    --
+    -- 为什么需要：DirectGPU 的显示尺寸往往很大（实测 984x656），
+    -- 按显示尺寸打包会得到 40KB/帧的 JPEG，单帧绘制约 200ms，
+    -- 20fps 需要 800KB/s 吞吐且帧预算只有 50ms —— CC 根本做不到。
+    -- 用 320x180 之类的尺寸打包，DirectGPU 会缩放显示，帧数据小 10 倍以上。
+    if opts.pack_size then
+        local pw, ph = tostring(opts.pack_size):match("^(%d+)[xX*](%d+)$")
+        if pw and ph then
+            want_w, want_h = tonumber(pw), tonumber(ph)
+            if want_w and want_h and want_w > 0 and want_h > 0 then
+                print(("Pack size overridden: %dx%d (display %s)")
+                    :format(want_w, want_h, tostring(pre_backend and pre_backend.width or "?")))
+            else
+                want_w, want_h = 64, 36
+            end
+        else
+            print("[W] -pack-size 需要 WxH 格式，例如 -pack-size 320x180")
+        end
     end
 
     local req_body = textutils.serializeJSON({
@@ -949,9 +975,18 @@ local state = {
     latency_display = 0,
     last_stat = clock.seconds(),
     nil_count = 0,
+    last_draw_at = nil,
+    last_miss_frame = nil,
+    last_decode_err = nil,
 }
 
+-- 播放时钟基准。注意这是 var 不是 const：playback_loop 开始时会重置，
+-- 因为从初始化到真正开播之间可能隔着十几秒（speakerlib 等待等）。
 local t_start = clock.seconds()
+
+-- 连续多久没有任何一帧画成功就判定饿死。按墙钟而不是次数，
+-- 因为每次失败本身的耗时不确定（200ms 的绘制 vs 立即 miss）。
+local STARVE_TIMEOUT = 15
 
 local function video_clock()
     if audio_engine == "range" and audio_player then
@@ -1147,10 +1182,16 @@ local function handleResult(token, handle)
     end
 end
 
--- 画一帧
+-- 画一帧。返回 "ok" | "miss"（没缓存）| "fail"（解码失败）
+--
+-- 必须区分 miss 和 fail：前者是网络/预取问题，后者是格式/解码问题，
+-- 两者的处置完全不同。之前统一返回 false，导致饿死时无法判断原因。
 local function drawFrame(n)
     local data = fsrc.cache[n]
-    if not data then return false end
+    if not data then
+        state.last_miss_frame = n
+        return "miss"
+    end
     -- 用毫秒时间源：os.clock 精度 50ms，对单帧绘制耗时的测量毫无意义
     local t0 = clock.millis()
     local ok, err = rend:present(data)
@@ -1159,30 +1200,95 @@ local function drawFrame(n)
 
     if ok then
         state.drawn = state.drawn + 1
+        state.drawn_total = (state.drawn_total or 0) + 1
         state.draw_ms_sum = state.draw_ms_sum + dtMs
+        -- 累计值：HUD 每秒会把上面三个清零用来算瞬时 FPS，
+        -- 所以总结里的平均值必须用这一组永不清零的计数器。
+        state.draw_ms_total = (state.draw_ms_total or 0) + dtMs
+        state.draw_count = (state.draw_count or 0) + 1
         state.draw_samples = state.draw_samples + 1
         if dtMs > state.draw_ms_max then state.draw_ms_max = dtMs end
         state.nil_count = 0
-        return true
+        state.last_draw_at = clock.seconds()
+        return "ok"
     end
     state.decode_fail = state.decode_fail + 1
+    state.last_decode_err = tostring(err)
     if opts.debug then
         print("Decode failed frame " .. n .. ": " .. tostring(err))
     end
-    return false
+    return "fail"
+end
+
+--- 统计缓存里的帧数与范围（用于诊断）
+local function cache_stats()
+    local n, lo, hi = 0, nil, nil
+    for k in pairs(fsrc.cache) do
+        n = n + 1
+        if not lo or k < lo then lo = k end
+        if not hi or k > hi then hi = k end
+    end
+    return n, lo, hi
+end
+
+--- 从 from 开始向后找第一个已缓存的帧号，最多找 limit 帧。
+--- 找不到返回 nil。
+local function next_cached(from, limit)
+    local stop = math.min(from + limit, fsrc.ready or total_frames)
+    for n = from, stop do
+        if fsrc.cache[n] then return n end
+    end
+    return nil
+end
+
+--- 选出这一拍该画哪一帧。
+---
+--- 关键设计：CC 上单帧绘制可能远慢于帧间隔（984x656 实测约 200ms，
+--- 而 20fps 的预算是 50ms）。如果无条件按墙上时钟追帧，target 会一路
+--- 甩到已缓存窗口之外，秒级内就饿死。
+---
+--- 所以策略是：
+---   1. 目标帧已缓存      -> 用它（正常追帧，画质优先）
+---   2. 否则从当前帧往后找最近的已缓存帧 -> 用它（退化为慢动作，不饿死）
+---   3. 往后一个都没有    -> 才是真的 miss，需要等网络
+local function pickFrame(target)
+    if fsrc.cache[target] then return target end
+    local n = next_cached(state.frame, fps * 5)
+    if n then return n end
+    -- 当前帧之后没有，但目标帧前后可能有（例如刚跳到别处）
+    if fsrc.cache[target + 1] then return target + 1 end
+    n = next_cached(target, fps * 3)
+    if n then return n end
+    return nil
 end
 
 -- ---------------------------------------------------------------------
 -- 主事件循环
 -- ---------------------------------------------------------------------
-local frame_timer = os.startTimer(frame_delay())
-local hud_timer = os.startTimer(0.5)
-local audio_timer = nil
-if audio_engine == "range" and audio_player then
-    audio_timer = os.startTimer(0)
-end
+-- 注意：这里只**定义**函数，不能就地执行。
+-- 之前写成 pcall(function() while ... end end) 直接运行，
+-- 导致播放循环在 speakerlib 启动和 "Starting playback" 打印之前就跑完了，
+-- 屏幕上的输出顺序完全是错的，且 t_start 与真正开播时间相差整段启动耗时。
+local function playback_loop()
+    local frame_timer = os.startTimer(frame_delay())
+    local hud_timer = os.startTimer(0.5)
+    local audio_timer = nil
+    if audio_engine == "range" and audio_player then
+        audio_timer = os.startTimer(0)
+    end
 
-local ok, err = pcall(function()
+    -- 时钟基准必须在这里重置：从 t_start 到真正开播之间可能隔了
+    -- 几十秒（speakerlib 等待、音频准备），不重置会让 video_clock()
+    -- 一开始就领先一大截，追帧逻辑直接把 state.frame 甩到很后面。
+    t_start = clock.seconds()
+    state.last_draw_at = t_start
+    state.last_miss_frame = nil
+    state.last_decode_err = nil
+
+    local buffered, lo, hi = cache_stats()
+    print(("Playback start: frame=%d cached=%d [%s..%s]")
+        :format(state.frame, buffered, tostring(lo), tostring(hi)))
+
     while state.running do
         local ev, a, b = os.pullEvent()
 
@@ -1202,14 +1308,40 @@ local ok, err = pcall(function()
                 state.frame = target
             end
 
-            if drawFrame(state.frame) then
-                if state.frame < total_frames then
-                    state.frame = state.frame + 1
+            -- 选帧：优先目标帧，其次最近的已缓存帧（慢绘制时退化为慢动作）
+            local chosen = pickFrame(target)
+            if chosen then
+                if chosen > state.frame then
+                    state.skipped = state.skipped + (chosen - state.frame)
+                end
+                state.frame = chosen
+            end
+
+            if chosen then
+                local result = drawFrame(chosen)
+                if result == "ok" then
+                    if state.frame < total_frames then
+                        state.frame = state.frame + 1
+                    end
+                elseif result == "fail" then
+                    -- 解码失败：丢弃这一帧继续往前，避免卡死在同一帧
+                    state.skipped = state.skipped + 1
+                    if state.frame < total_frames then
+                        state.frame = state.frame + 1
+                    end
                 end
             else
+                -- 一个可用帧都没有：等网络。按墙钟判定是否真饿死。
                 state.skipped = state.skipped + 1
                 state.nil_count = state.nil_count + 1
-                if state.nil_count >= 20 then
+                if opts.debug and state.nil_count <= 3 then
+                    local bn, blo, bhi = cache_stats()
+                    print(("[miss] target=%d frame=%d cached=%d [%s..%s] ready=%s")
+                        :format(target, state.frame, bn, tostring(blo), tostring(bhi),
+                            tostring(fsrc.ready)))
+                end
+                local stalled = clock.seconds() - (state.last_draw_at or t_start)
+                if stalled > STARVE_TIMEOUT then
                     state.running = false
                     state.stop_reason = "starvation"
                     break
@@ -1294,10 +1426,10 @@ local ok, err = pcall(function()
             break
         end
     end
-end)
+end
 
 -- ---------------------------------------------------------------------
--- 启动
+-- 启动（必须先启动音频，再进入播放循环）
 -- ---------------------------------------------------------------------
 if audio_engine == "speakerlib" then
     if not launch_speakerlib() then
@@ -1312,8 +1444,9 @@ if audio_engine == "speakerlib" then
 end
 
 print("Starting playback (FPS: " .. fps .. ")")
-
 state.running = true
+
+local ok, err = pcall(playback_loop)
 
 state.running = false
 if audio_player then audio_player:stop() end
@@ -1327,16 +1460,57 @@ if not ok then
 elseif state.stop_reason == "starvation" then
     print("No available video data.")
     print("Network too slow or frame size too large, try a smaller -size.")
+    -- 诊断：区分"没取到帧"和"取到了但画不出来"
+    local buffered, lo, hi = cache_stats()
+    print(("  stalled at frame %s (target %s), cached %d [%s..%s]")
+        :format(tostring(state.last_miss_frame), tostring(state.frame),
+            buffered, tostring(lo), tostring(hi)))
+    if state.last_decode_err then
+        print(("  last decode error: %s"):format(state.last_decode_err))
+    end
+    local avg = state.draw_samples > 0 and (state.draw_ms_sum / state.draw_samples) or 0
+    if avg > 1000 / math.max(1, fps) then
+        print(("  draw avg %.0f ms > frame budget %.0f ms: resolution too high")
+            :format(avg, 1000 / math.max(1, fps)))
+    end
 else
     print("Playback finished")
 end
 
 print("Play_Time: " .. util.hms(elapsed))
 print(("Drawn: %d  Skipped: %d  DecodeFail: %d")
-    :format(state.drawn, state.skipped, state.decode_fail))
-if state.draw_ms_max > 0 then
-    print(("Draw peak: %.1f ms"):format(state.draw_ms_max))
+    :format(state.drawn_total or 0, state.skipped, state.decode_fail))
+
+-- 绘制成本与吞吐：这两个数字决定能不能达到目标帧率，必须可核查。
+local samples = state.draw_count or 0
+if samples > 0 then
+    local avg = (state.draw_ms_total or 0) / samples
+    local budget = 1000 / math.max(1, fps)
+    print(("Draw: avg %.1f ms / peak %.1f ms  (%d samples, budget %.0f ms)")
+        :format(avg, state.draw_ms_max, samples, budget))
+    if avg > budget then
+        print(("  -> draw-limited: max reachable %.1f fps at this resolution")
+            :format(1000 / avg))
+        print(("  -> display %dx%d = %d px; try a lower -res or -pack-size")
+            :format(frame_w, frame_h, frame_w * frame_h))
+    end
 end
+
+-- 实际吞吐（字节/秒）与目标需求的对比
+local bytes = tonumber(fsrc.stats.bytes) or 0
+if elapsed > 0 and bytes > 0 then
+    local bps = bytes / elapsed
+    local need = bps
+    if (state.drawn_total or 0) > 0 then
+        need = bytes / state.drawn_total * fps
+    end
+    print(("Net: %s/s actual, %s/s needed for %dfps")
+        :format(util.human(bps), util.human(need), fps))
+    if bps < need then
+        print(("  -> bandwidth-limited: use a smaller -pack-size"))
+    end
+end
+
 print(("Range: index %d req / frames %d req / %s")
     :format(fsrc.stats.idx, fsrc.stats.pak, util.human(fsrc.stats.bytes)))
 if audio_player and audio_player.active.mix then
