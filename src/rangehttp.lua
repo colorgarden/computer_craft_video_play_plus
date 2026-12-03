@@ -45,19 +45,50 @@ local MAX_PARALLEL = 6
 -- ======================================================================
 -- 同步路径的串行锁
 -- ======================================================================
+-- 为什么需要锁：CC 的 http.get 内部会 while os.pullEvent() 直到匹配自己的
+-- URL，期间丢弃所有其它事件。两个协程同时调用必然互相吃掉对方的事件。
+--
+-- 为什么锁必须能自愈：
+--   锁存在 _G 里，而 _G 在同一个电脑内**跨程序运行保留**（play.lua 每次
+--   运行只是新的协程，不是新的 Lua machine）。一旦某次调用在 acquire 和
+--   release 之间抛了异常，锁就永久是 true，之后每次 play 都会卡死在第一个
+--   请求上（表现为停在 "Reading frame index..." 一动不动）。
+--
+--   所以：1) acquire/release 之间一律 pcall 包住；
+--        2) 模块加载时强制清锁（新进程一定没有在飞的请求）。
 local GLOBAL_LOCK_KEY = "__ccvp_http_lock"
 
+-- 模块加载即清锁：能走到这里说明是新一次程序运行，
+-- 上一个进程留下的锁必然是脏的（旧协程已经不存在了）。
+_G[GLOBAL_LOCK_KEY] = nil
+
 local function acquire()
+    local guard = 0
     while _G[GLOBAL_LOCK_KEY] do
-        -- 让出执行权（sleep 在协程里等价于 pullEvent("timer")，
-        -- 但同步路径本来就不与其它协程并发，安全）
-        sleep(0)
+        guard = guard + 1
+        if guard > 300 then
+            -- 30 秒还拿不到，说明持锁者已经死了，强行接管
+            _G[GLOBAL_LOCK_KEY] = nil
+            break
+        end
+        sleep(0.1)
     end
     _G[GLOBAL_LOCK_KEY] = true
 end
 
 local function release()
-    _G[GLOBAL_LOCK_KEY] = false
+    _G[GLOBAL_LOCK_KEY] = nil
+end
+
+--- 在锁保护下执行 fn，保证无论如何都会释放锁。
+local function locked(fn, ...)
+    acquire()
+    local ok, a, b, c, d = pcall(fn, ...)
+    release()
+    if not ok then
+        return nil, nil, nil, tostring(a)
+    end
+    return a, b, c, d
 end
 
 function M._lock_held()
@@ -258,12 +289,40 @@ local function request_once(url, opts)
         timeout = opts.timeout or DEFAULT_TIMEOUT,
     }
 
-    acquire()
-    local handle, err = http.get(request)
-    release()
+    -- http.get 的返回值：
+    --   成功(2xx/3xx)  -> handle
+    --   网络错误        -> nil, message
+    --   HTTP 错误(404等)-> nil, reasonPhrase, responseHandle
+    --
+    -- 注意 404 属于 http_failure（HttpRequestHandler.java: 只有 200<=code<400
+    -- 才发 http_success）。第三个返回值是一个可读的 handle，**必须关闭**，
+    -- 否则会占用一个 HTTP 资源槽；泄漏 16 个之后 http.request 直接抛
+    -- "Too many ongoing HTTP requests"。
+    local handle, err, errResponse, thrown = locked(function()
+        return http.get(request)
+    end)
+
+    if thrown then
+        -- http.get 自己抛了（例如 "Too many ongoing HTTP requests"），
+        -- 这种情况锁已经在 locked() 里释放过了。
+        return nil, nil, nil, "http.get error: " .. tostring(thrown)
+    end
 
     if not handle then
-        return nil, nil, nil, err or "request failed"
+        local code, msg
+        if errResponse then
+            pcall(function()
+                code = errResponse.getResponseCode()
+                msg = select(2, errResponse.getResponseCode())
+            end)
+            pcall(function() errResponse.close() end)
+            local detail = msg or err or "request failed"
+            if code then
+                return nil, code, nil, ("HTTP %d %s"):format(code, tostring(detail))
+            end
+            return nil, nil, nil, tostring(detail)
+        end
+        return nil, nil, nil, tostring(err or "request failed")
     end
 
     local body, code, rh = read_handle(handle)
@@ -336,7 +395,6 @@ function M.probe(url, opts)
     if body == nil then
         return nil, err or "probe failed"
     end
-
     local accept = hget(headers, "Accept-Ranges")
     local cr = parse_content_range(hget(headers, "Content-Range"))
     local size = cr and cr.total or tonumber(hget(headers, "Content-Length") or "")

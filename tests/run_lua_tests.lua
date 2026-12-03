@@ -262,6 +262,30 @@ do
     check("只发 1 次 idx 请求", src.stats.idx == 1, src.stats.idx)
 end
 
+-- 回归：任务不存在（404）必须立刻报错，不能挂住或静默返回 0 帧。
+-- 真机症状：停在 "Reading frame index..." 一动不动。
+do
+    local missing = BASE .. "-gone"
+    mock.add_resource(missing .. "/frames.idx", "not found", 404)
+    local src = framesource.new({ base = missing, name = "frames" })
+    local ready, err = src:refresh()
+    check("404 返回 nil", ready == nil, tostring(ready))
+    check("404 错误可读", type(err) == "string" and err:find("404", 1, true) ~= nil,
+        tostring(err))
+    check("404 提示 job 过期或 id 错误",
+        type(err) == "string" and (err:find("过期", 1, true) ~= nil
+            or err:find("输错", 1, true) ~= nil), tostring(err))
+end
+
+-- 回归：http.get 抛异常时锁必须释放（否则下一次 play 永久卡死）
+do
+    local held_before = rangehttp._lock_held()
+    check("开始前锁是空闲的", held_before == false)
+    -- 正常请求后锁必须回到空闲
+    rangehttp.get(BASE .. "/frames.idx", { range = { 0, 12 } })
+    check("请求后锁已释放", rangehttp._lock_held() == false)
+end
+
 do
     local src = framesource.new({ base = BASE, name = "frames", cache_frames = 4 })
     src:refresh()

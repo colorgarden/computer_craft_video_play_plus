@@ -207,13 +207,15 @@ M.resources = {}
 M.prefixes = {}
 M.request_log = {}
 
-function M.add_resource(url, body)
-    M.resources[url] = { body = body, size = #body }
+--- 注册资源。status 用于模拟错误响应（404 等）。
+--- real CC 对非 2xx/3xx 走 http_failure，这里如实传递。
+function M.add_resource(url, body, status)
+    M.resources[url] = { body = body, size = #body, status = status or 200 }
 end
 
 --- 前缀匹配的资源（用于带随机参数的 URL）
-function M.add_prefix(prefix, body)
-    M.prefixes[prefix] = { body = body, size = #body }
+function M.add_prefix(prefix, body, status)
+    M.prefixes[prefix] = { body = body, size = #body, status = status or 200 }
 end
 
 function M.reset()
@@ -293,7 +295,19 @@ local function pull_event(filter)
         local ok, res = pcall(do_request, u.req)
         table.remove(M.inflight_urls, i)
         if ok then
-            M.event_queue[#M.event_queue + 1] = { "http_success", u.url, res }
+            -- 关键：CC 按状态码分流（HttpRequestHandler.java）：
+            --   200 <= code < 400  -> http_success
+            --   其它（404/403/416…）-> http_failure, 带 reason 和响应句柄
+            local code = 200
+            pcall(function() code = select(1, res.getResponseCode()) end)
+            if code and code >= 200 and code < 400 then
+                M.event_queue[#M.event_queue + 1] = { "http_success", u.url, res }
+            else
+                local reason = "Error"
+                pcall(function() reason = select(2, res.getResponseCode()) end)
+                M.event_queue[#M.event_queue + 1] =
+                    { "http_failure", u.url, tostring(reason), res }
+            end
         else
             M.event_queue[#M.event_queue + 1] = { "http_failure", u.url, tostring(res) }
         end
@@ -316,7 +330,7 @@ local function pull_event(filter)
     while #M.event_queue > 0 do
         local ev = table.remove(M.event_queue, 1)
         if not filter or ev[1] == filter or ev[1] == "terminate" then
-            return ev[1], ev[2], ev[3]
+            return ev[1], ev[2], ev[3], ev[4]
         end
         -- 不匹配：丢弃（CC 的真实行为）
     end
@@ -376,12 +390,14 @@ function http.get(url, headers, binary)
     if not ok then return nil, "request failed" end
 
     -- 与 CC 相同的消费方式：无 filter，逐事件检查
+    -- 注意 http_failure 的第 3 个参数是错误响应句柄（404 时非 nil），
+    -- 调用方必须负责关闭它，否则会泄漏 HTTP 资源槽。
     while true do
-        local ev, a, b = os.pullEvent()
+        local ev, a, b, c = os.pullEvent()
         if ev == "http_success" and a == req.url then
             return b
         elseif ev == "http_failure" and a == req.url then
-            return nil, tostring(b)
+            return nil, tostring(b), c
         end
     end
 end
@@ -398,11 +414,11 @@ function http.post(url, body, headers)
     if not ok then return nil, "request failed" end
 
     while true do
-        local ev, a, b = os.pullEvent()
+        local ev, a, b, c = os.pullEvent()
         if ev == "http_success" and a == req.url then
             return b
         elseif ev == "http_failure" and a == req.url then
-            return nil, tostring(b)
+            return nil, tostring(b), c
         end
     end
 end
@@ -438,6 +454,14 @@ function do_request(req_or_url, maybe_body, maybe_headers, maybe_binary)
     end
     if not res then
         return nil, "404"
+    end
+
+    -- 显式声明的错误状态（用于测 404/403 等路径）
+    if res.status and res.status ~= 200 then
+        return make_handle(res.body or "", res.status, {
+            ["Content-Length"] = tostring(#(res.body or "")),
+            ["Content-Type"] = "text/plain",
+        })
     end
 
     local total = res.size

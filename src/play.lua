@@ -121,6 +121,17 @@ if #missing_self > 0 then
     error(("缺少模块: %s\n请把它们放到 %s"):format(table.concat(missing_self, ", "), mypath), 0)
 end
 
+-- 清掉可能残留的 HTTP 串行锁。
+-- _G 在同一个电脑内跨程序运行保留，package.loaded 也会缓存已加载的模块，
+-- 所以仅靠 rangehttp 模块加载时清锁并不可靠：若上一次 play 崩在
+-- acquire 与 release 之间，锁会一直是 true，导致本次卡在第一个请求上
+-- （症状：停在 "Reading frame index..." 一动不动）。这里每次启动都清一次。
+local LOCK_KEY = "__ccvp_http_lock"
+if _G[LOCK_KEY] then
+    print("[W] 检测到上次运行残留的 HTTP 锁，已清理")
+    _G[LOCK_KEY] = nil
+end
+
 local util = require("util")
 local clock = require("clock")
 local rangehttp = require("rangehttp")
@@ -139,7 +150,7 @@ Usage: play <video_url | task_id | pack_dir> [options]
   pack_dir    静态包目录（含 manifest.json），无后端时使用
 
 Options:
-  -server <url>    ccvp 后端地址（默认 http://colorgamed.top:8437 见 DEFAULT_SERVER）
+  -server <url>    ccvp 后端地址（默认 http://colorgarden.top:8437 见 DEFAULT_SERVER）
   -debug           Enable debug mode with performance metrics
   -backend <kind>  directgpu (default) | tmgpu
   -res <N>         DirectGPU resolution multiplier (0=auto)
@@ -269,13 +280,33 @@ local input = opts.input
 local server_url = opts.server or DEFAULT_SERVER
 if server_url:sub(-1) == "/" then server_url = server_url:sub(1, -2) end
 
+--- 安全 GET：无论成功失败都关闭句柄。
+---
+--- 为什么必须这样做：CC 的 http.get 在 HTTP 错误（404/403/416…）时不返回
+--- handle，而是返回 (nil, reasonPhrase, errorResponseHandle)。
+--- 那个 errorResponseHandle 若不一并关闭，就永久占着一个 HTTP 资源槽；
+--- 泄漏满 CoreConfig.httpMaxRequests（默认 16）之后，所有 http.request
+--- 都会抛 "Too many ongoing HTTP requests"。
+--- 返回 (body, code) 或 (nil, code, errMessage)
+local function safe_get(url, accept, binary)
+    local handle, err, errResponse = http.get(url, accept, binary)
+    if handle then
+        local okCode, code = pcall(function() return handle.getResponseCode() end)
+        local okRead, body = pcall(function() return handle.readAll() end)
+        pcall(function() handle.close() end)
+        return (okRead and body) or nil, okCode and code or nil, nil
+    end
+    local code, msg
+    if errResponse then
+        pcall(function() code, msg = errResponse.getResponseCode() end)
+        pcall(function() errResponse.close() end)
+    end
+    return nil, code, tostring(msg or err or "request failed")
+end
+
 local function probe_server(url)
     if type(url) ~= "string" or url == "" then return false end
-    local handle = http.get(url .. "/health", { ["Accept"] = "text/plain" }, false)
-    if not handle then return false end
-    local code = handle.getResponseCode()
-    local body = handle.readAll()
-    handle.close()
+    local body, code = safe_get(url .. "/health", { ["Accept"] = "text/plain" }, false)
     return code == 200 and type(body) == "string" and body:sub(1, 2) == "ok"
 end
 
@@ -296,12 +327,8 @@ end
 --- 静态包目录和视频 URL 都可能以 http(s) 开头，只能靠这个区分
 local function has_manifest(dir)
     local url = dir:gsub("/+$", "") .. "/manifest.json"
-    local handle = http.get(url, { ["Accept"] = "application/json" }, false)
-    if not handle then return false end
-    local ok = handle.getResponseCode()
-    local body = handle.readAll()
-    handle.close()
-    if ok ~= 200 or type(body) ~= "string" or #body == 0 then return false end
+    local body, code = safe_get(url, { ["Accept"] = "application/json" }, false)
+    if code ~= 200 or type(body) ~= "string" or #body == 0 then return false end
     local okj, data = pcall(textutils.unserializeJSON, body)
     return okj and type(data) == "table" and type(data.frames) == "number"
 end
@@ -409,9 +436,15 @@ elseif kind == "video" then
 
     print(("Requesting job: %dx%d @%dfps %s")
         :format(want_w, want_h, opts.fps or 20, want_format))
-    local handle, err = http.post(server_url .. "/api/jobs", req_body)
+    local handle, err, errResponse = http.post(server_url .. "/api/jobs", req_body)
     if not handle then
-        print("Job creation failed: " .. tostring(err))
+        local code, msg
+        if errResponse then
+            pcall(function() code, msg = errResponse.getResponseCode() end)
+            pcall(function() errResponse.close() end)
+        end
+        print(("Job creation failed: HTTP %s %s")
+            :format(tostring(code or "?"), tostring(msg or err)))
         return
     end
     local body = handle.readAll()
@@ -428,10 +461,9 @@ elseif kind == "video" then
     -- 轮询到首批帧就绪
     local waited = 0
     while waited < 90 do
-        local h2 = http.get(server_url .. "/api/jobs/" .. job_id)
-        if h2 then
-            local sbody = h2.readAll()
-            h2.close()
+        local sbody, scode = safe_get(server_url .. "/api/jobs/" .. job_id,
+            { ["Accept"] = "application/json" }, false)
+        if sbody and scode == 200 then
             local ok2, snap = pcall(textutils.unserializeJSON, sbody)
             if ok2 and type(snap) == "table" then
                 if snap.status == "error" then
@@ -466,11 +498,14 @@ end
 -- manifest（静态包模式）
 -- ---------------------------------------------------------------------
 local function fetch_json(url)
-    local handle, err = http.get(url, { ["Accept"] = "application/json" }, false)
-    if not handle then return nil, err or "无法连接" end
-    local body = handle.readAll()
-    handle.close()
-    if not body or #body == 0 then return nil, "响应为空" end
+    local body, code, err = safe_get(url, { ["Accept"] = "application/json" }, false)
+    if not body then
+        if code then
+            return nil, ("HTTP %d %s"):format(code, tostring(err or ""))
+        end
+        return nil, err or "无法连接"
+    end
+    if #body == 0 then return nil, "响应为空" end
     local ok, data = pcall(textutils.unserializeJSON, body)
     if not ok or type(data) ~= "table" then return nil, "JSON 解析失败" end
     return data
@@ -486,10 +521,9 @@ local manifest, merr
 if kind == "task" or kind == "video" then
     -- 后端模式：没有静态 manifest.json，用任务快照合成等价结构，
     -- 下游代码（帧源、音频、HUD）完全不区分两种模式。
-    local h = http.get(server_url .. "/api/jobs/" .. job_id)
-    if h then
-        local sbody = h.readAll()
-        h.close()
+    local sbody, scode2 = safe_get(server_url .. "/api/jobs/" .. job_id,
+        { ["Accept"] = "application/json" }, false)
+    if sbody and scode2 == 200 then
         local ok, snap = pcall(textutils.unserializeJSON, sbody)
         if ok and type(snap) == "table" then
             manifest = {

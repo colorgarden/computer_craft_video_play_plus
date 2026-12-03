@@ -71,7 +71,15 @@ end
 --- 探测已就绪帧数（索引长度 / 12）
 function FrameSource:refresh()
     local info, err = rangehttp.probe(self.idx_url, { timeout = self.timeout })
-    if not info then return nil, err end
+    if not info then
+        -- 404 代表任务不存在（后端 TTL 过期 / job id 打错 / 已删除）。
+        -- 这种情况必须明确报出来，不能让调用方等下去。
+        if type(err) == "string" and err:find("404", 1, true) then
+            return nil, "任务不存在（HTTP 404）: " .. tostring(self.idx_url)
+                .. "\n  可能原因: job 已过期清理、id 输错、后端已重启"
+        end
+        return nil, err
+    end
     if info.code ~= 200 and info.code ~= 206 then
         return nil, ("索引不可读 HTTP %s"):format(tostring(info.code))
     end
