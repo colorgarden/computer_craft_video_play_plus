@@ -1,8 +1,10 @@
-* text=auto eol=lf
 *.lua text eol=lf
 *.py text eol=lf
 *.md text eol=lf
 *.json text eol=lf
+*.gitattributes text eol=lf
+*.gitignore text eol=lf
+LICENSE text eol=lf
 *.dfpwm binary
 *.pak binary
 *.idx binary

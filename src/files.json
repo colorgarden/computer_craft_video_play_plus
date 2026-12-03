@@ -21,8 +21,8 @@
     },
     {
       "path": "logo.lua",
-      "size": 10185,
-      "sha1": "ef7dc0b0af2cded6876f01a8170d44b3248abad8"
+      "size": 10140,
+      "sha1": "40b62ddfaa7e69aaa16ab662a6acf83b71ed1976"
     },
     {
       "path": "md5.lua",
@@ -61,5 +61,5 @@
       "url": "https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua"
     }
   ],
-  "total_bytes": 103432
+  "total_bytes": 103387
 }
