@@ -117,13 +117,47 @@ GOOS=linux GOARCH=amd64 go build -o ccvp-linux ./cmd/ccvp
 
 #### 2. CC 端直接播放
 
+语义与上游一致：**第一个参数永远是视频源或 task_id**，后端地址只来自 `-server`。
+
 ```bash
-play http://192.168.1.10:8080/                     # base 就是服务地址
-play http://192.168.1.10:8080/ -debug
-play "https://www.bilibili.com/video/BV1xx411c7mD" -server http://192.168.1.10:8080/
+play <视频URL>                 # 交给后端转码后播放
+play <task_id>                 # 播放已有任务（上游行为）
+play <静态包目录>               # 无后端时的退路，读该目录的 manifest.json
 ```
 
-客户端会自动：探测 `/health` → 创建任务（同参数复用）→ 轮询到首批帧就绪 → 开始播放。
+```bash
+# 播放任意视频地址
+play http://example.com/video.mp4 -server http://colorgarden.top:8437
+
+# 播放服务端本地已有的源
+play http://colorgarden.top:8437/sources/demo.mp4
+
+# 播放已有任务（不重新转码）
+play a87dc1002 -server http://colorgarden.top:8437
+
+# B 站（CC 端解析直链，后端转码）
+play "https://www.bilibili.com/video/BV1xx411c7mD" -server http://colorgarden.top:8437
+```
+
+`-server` 省略时用内置默认值 `http://colorgarden.top:8437`。
+
+**输入判定是确定的，不靠猜测**：
+
+| 输入形态 | 判定为 |
+| --- | --- |
+| 6–16 位十六进制 | `task_id` |
+| B 站地址（BV/av/ep/ss/md） | 视频源（先解析直链） |
+| 其它 URL 且 `<url>/manifest.json` 可解析 | 静态包目录 |
+| 其它 URL | 视频源 |
+| 本地路径 | 静态包目录 |
+
+把后端地址本身当视频源会明确报错，而不是让后端去下载自己：
+
+```
+That URL is the backend itself: http://colorgarden.top:8437
+Pass a video URL instead, e.g.:
+  play http://example.com/video.mp4 -server http://colorgarden.top:8437
+```
 
 **多个 CC 同时请求同一个视频时，后端只跑一次 ffmpeg**，所有客户端读同一份产物。
 
@@ -220,10 +254,13 @@ installer -base http://192.168.1.10:8080/src
 
 ### 4. 播放
 
+语义与上游一致，第一个参数是视频源 / task_id / 静态包目录：
+
 ```bash
-play http://192.168.1.10:8080/                                   # 静态包
-play "https://www.bilibili.com/video/BV1xx411c7mD" -debug         # B 站（解析后提示打包）
-play http://192.168.1.10:8080/ -audio range -t 30                 # 从 30 秒起
+play http://example.com/video.mp4 -server http://srv:8437   # 后端转码任意视频
+play a87dc1002 -server http://srv:8437                      # 播放已有任务
+play http://srv/demo/                                        # 静态包目录
+play http://srv/demo/ -audio range -t 30                     # 从 30 秒起
 ```
 
 首次运行会自动下载支持库：
@@ -283,19 +320,20 @@ play http://192.168.1.10:8080/ -audio range -t 30                 # 从 30 秒�
 CC 端解析出 dash 直链后，**交给 ccvp 后端转码**，然后正常播放：
 
 ```bash
-play "https://www.bilibili.com/video/BV1xx411c7mD" -server http://192.168.1.10:8080/
+play "https://www.bilibili.com/video/BV1xx411c7mD" -server http://colorgarden.top:8437
 ```
 
 ```
 Detected Bilibili URL: https://www.bilibili.com/video/BV1xx411c7mD
 Resolving direct stream URLs (wbi signed)...
   标题  480P  852x480
-Detected ccvp backend: http://192.168.1.10:8080
 Requesting job: 64x36 @20fps jpg
 Job 68eee8001
 Ready: 47/100 frames
-Stream base: http://192.168.1.10:8080/stream/68eee8001
+Stream base: http://colorgarden.top:8437/stream/68eee8001
 ```
+
+没有 `-server` 时用默认后端；若默认后端不可达会明确报错，不会静默失败。
 
 没有 `-server` 时只解析不播放（因为没有后端可以转码）。
 

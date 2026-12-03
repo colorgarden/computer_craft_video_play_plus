@@ -357,8 +357,11 @@ do
     mock.reset()  -- 没有任何资源
     local ok, err, out = run_play({ BASE })
     check("缺 manifest 不崩溃", ok, err)
-    check("提示读取失败",
-        (table.concat(out, "\n"):find("Failed to read manifest") ~= nil))
+    local joined = table.concat(out, "\n")
+    -- URL 且无 manifest.json -> 视为视频源，需要后端
+    check("提示需要后端",
+        joined:find("No ccvp backend") ~= nil or
+        joined:find("Failed to read manifest") ~= nil, joined:sub(1, 300))
 end
 
 do
@@ -489,11 +492,10 @@ do
     mock.add_resource(stream_base .. "/audio_left.dfpwm", audio)
     mock.add_resource(stream_base .. "/audio_right.dfpwm", audio)
 
-    local ok, err, out, calls = run_play({ SRV }, "directgpu")
+    local ok, err, out, calls = run_play(
+        { "http://example.com/v.mp4", "-server", SRV }, "directgpu")
     check("服务端模式正常", ok, err)
     local joined = table.concat(out, "\n")
-    check("识别出 ccvp 后端", joined:find("Detected ccvp backend") ~= nil,
-        joined:sub(1, 400))
     check("创建了任务", joined:find("Job " .. JOB) ~= nil, joined:sub(1, 500))
     check("等待就绪", joined:find("Ready:") ~= nil, joined:sub(1, 600))
     check("Stream base 指向 /stream", joined:find("/stream/" .. JOB) ~= nil,
@@ -530,8 +532,53 @@ do
     local ok, err, out = run_play({ "http://example.com/v.mp4", "-server", SRV }, "directgpu")
     check("-server 模式正常", ok, err)
     local joined = table.concat(out, "\n")
-    check("识别出后端", joined:find("Detected ccvp backend") ~= nil, joined:sub(1, 400))
     check("命中复用", joined:find("reused") ~= nil, joined:sub(1, 500))
+end
+
+print("\n[11b] task_id 直接播放（上游语义）")
+do
+    local SRV = "http://ccvp.test3"
+    local JOB = "a87dc1002"
+    mock.reset()
+    mock.add_resource(SRV .. "/health", "ok")
+    mock.add_resource(SRV .. "/api/jobs/" .. JOB, textutils.serializeJSON({
+        job_id = JOB, status = "completed", frames_ready = 20,
+        format = "jpg", width = 64, height = 36, fps = FPS, duration = 1,
+        progress = { frames_total = 20 },
+    }))
+    local idx, pak, off = {}, {}, 0
+    for i = 1, 20 do
+        local jpeg = "\255\216" .. ("t%04d"):format(i) .. string.rep("\0", 20) .. "\255\217"
+        idx[#idx + 1] = u64be(off) .. u32be(#jpeg)
+        pak[#pak + 1] = jpeg
+        off = off + #jpeg
+    end
+    mock.add_resource(SRV .. "/stream/" .. JOB .. "/frames.idx", table.concat(idx))
+    mock.add_resource(SRV .. "/stream/" .. JOB .. "/frames.pak", table.concat(pak))
+
+    local ok, err, out = run_play({ JOB, "-server", SRV }, "directgpu")
+    check("task_id 模式正常", ok, err)
+    local joined = table.concat(out, "\n")
+    check("提示播放已有任务", joined:find("Playing existing job") ~= nil,
+        joined:sub(1, 400))
+    check("没有创建新任务", joined:find("Requesting job") == nil, joined:sub(1, 400))
+    check("走 /stream/", joined:find("/stream/" .. JOB) ~= nil, joined:sub(1, 500))
+end
+
+print("\n[11c] 把服务端地址当视频源时给出明确提示")
+do
+    local SRV = "http://ccvp.test4"
+    mock.reset()
+    mock.add_resource(SRV .. "/health", "ok")
+
+    local ok, err, out = run_play({ SRV, "-server", SRV }, "directgpu")
+    check("不崩溃", ok, err)
+    local joined = table.concat(out, "\n")
+    check("提示这是后端地址", joined:find("That URL is the backend itself") ~= nil,
+        joined:sub(1, 400))
+    check("给出正确示例", joined:find("Pass a video URL instead") ~= nil,
+        joined:sub(1, 500))
+    check("没有发起任务创建", joined:find("Requesting job") == nil, joined:sub(1, 300))
 end
 
 print("\n[12] /health 不匹配时回退静态模式")

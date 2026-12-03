@@ -118,14 +118,17 @@ local audiosource = require("audiosource")
 local renderer = require("renderer")
 
 -- ---------------------------------------------------------------------
--- 参数（保持上游命名与默认值）
+-- 参数（保持上游命名与语义）
 -- ---------------------------------------------------------------------
 local HELP = [[
-Usage: play <base_url or manifest.json or bilibili_url> [options]
+Usage: play <video_url | task_id | pack_dir> [options]
 
-  base_url   包含 manifest.json / frames.idx / frames.pak / audio*.dfpwm 的目录
+  video_url   视频地址（http/https）或 B 站地址，配合 -server 由后端转码
+  task_id     已有任务 ID（纯数字或十六进制），直接播放
+  pack_dir    静态包目录（含 manifest.json），无后端时使用
 
 Options:
+  -server <url>    ccvp 后端地址（默认 http://colorgamed.top:8437 见 DEFAULT_SERVER）
   -debug           Enable debug mode with performance metrics
   -backend <kind>  directgpu (default) | tmgpu
   -res <N>         DirectGPU resolution multiplier (0=auto)
@@ -137,12 +140,18 @@ Options:
   -page <N>        Bilibili part number
   -height <N>      Bilibili preferred quality height
   -audio <mode>    speakerlib (default) | range | off
+  -fps <N>         Target fps for backend packing (default 20)
+  -batch <N>       Frames per Range request (default 10)
   -loop            Loop playback
   -help            Show this help
 ]]
 
+-- 默认后端地址。上游是写死的 newgmapi.liulikeji.cn，这里换成本项目的部署。
+local DEFAULT_SERVER = "http://colorgarden.top:8437"
+
 local opts = {
-    base = nil,
+    input = nil,          -- 第一个位置参数（视频源 / task_id / 包目录）
+    server = nil,         -- 后端地址，nil 表示用 DEFAULT_SERVER
     debug = false,
     auto = false,
     pix_fmt = "pal8",
@@ -158,7 +167,6 @@ local opts = {
     prefer_height = 360,
     fps = 20,
     batch = 10,
-    video_source = nil,   -- 服务端模式下要打包的源（URL 或直链）
 }
 
 do
@@ -221,78 +229,34 @@ do
         elseif a == "-help" then
             print(HELP)
             error("Help requested", 0)
-        elseif a:sub(1, 1) ~= "-" and not opts.base then
-            opts.base = a
+        elseif a:sub(1, 1) ~= "-" and not opts.input then
+            opts.input = a
         end
         i = i + 1
     end
 end
 
-if not opts.base then
+if not opts.input then
     print(HELP)
     return
 end
 
 -- ---------------------------------------------------------------------
--- 输入判定
+-- 输入判定（对齐上游语义）
 -- ---------------------------------------------------------------------
--- 三种输入：
---   1. ccvp 服务地址       -> 创建任务，边转边播（多客户端共享）
---   2. 静态包目录          -> 直接读 manifest.json
---   3. B 站地址            -> 解析直链，作为 video_source 交给服务端打包
+-- 上游：play <视频URL> 或 play <task_id>，服务端由 -server 指定。
+-- 本版保持这个约定，额外支持「静态包目录」作为无后端时的退路。
 --
--- B 站解析在 CC 端完成（移植自 yt-dlp 的 wbi 签名与 playurl），
--- 但解出的 m4s 是 H.264/HEVC，CC 解不了，必须交给 ccvp 后端转成 JPEG。
-local bili_stream = nil
-local bili_url = nil
-
-do
-    local ok_bili, bili = pcall(require, "bilibili")
-    if ok_bili and bili then
-        local parsed = bili.parse_url(opts.base)
-        if parsed then
-            bili_url = opts.base
-            print("Detected Bilibili URL: " .. opts.base)
-            print("Resolving direct stream URLs (wbi signed)...")
-
-            local stream, err = bili.resolve(opts.base, {
-                page = opts.page or 1,
-                prefer_height = opts.prefer_height or 360,
-                timeout = 20,
-            })
-            if not stream then
-                print("Bilibili resolve failed: " .. tostring(err))
-            else
-                bili_stream = stream
-                print(("  %s  %s  %s"):format(
-                    tostring(stream.title or "?"),
-                    tostring(stream.quality_name or stream.quality or "?"),
-                    stream.height and (tostring(stream.width) .. "x" .. tostring(stream.height)) or ""))
-                -- 服务端模式下，把直链交给后端打包
-                opts.video_source = stream.video_url
-            end
-        end
-    end
-end
-
-local base = opts.base
-if base:match("manifest%.json$") then
-    base = base:gsub("manifest%.json$", "")
-end
-if base:sub(-1) == "/" then base = base:sub(1, -2) end
-
--- ---------------------------------------------------------------------
--- 后端模式
--- ---------------------------------------------------------------------
--- 三种情形：
---   a) base 本身就是 ccvp 服务地址  -> 用它当服务端，源也用 base（服务端会拒绝）
---   b) -server 指定了服务地址        -> 用它当服务端，base 作为视频源
---   c) 都不是                        -> 静态包模式
+-- 判定顺序（不靠猜）：
+--   1. 纯数字 / 短十六进制    -> task_id
+--   2. B 站地址              -> 解析直链，交给后端
+--   3. http(s) 地址          -> 视频源，交给后端
+--   4. 其它                  -> 本地/相对路径的静态包
 --
--- 判定：探测 /health 是否返回 "ok"。
-local server_mode = false
-local job_id = nil
-local server_url = opts.server
+-- 「是不是服务端地址」不再是判据：服务端只来自 -server 或 DEFAULT_SERVER。
+local input = opts.input
+local server_url = opts.server or DEFAULT_SERVER
+if server_url:sub(-1) == "/" then server_url = server_url:sub(1, -2) end
 
 local function probe_server(url)
     if type(url) ~= "string" or url == "" then return false end
@@ -304,27 +268,116 @@ local function probe_server(url)
     return code == 200 and type(body) == "string" and body:sub(1, 2) == "ok"
 end
 
-if server_url then
-    if server_url:sub(-1) == "/" then server_url = server_url:sub(1, -2) end
-    server_mode = probe_server(server_url)
-    if not server_mode then
-        print("[W] -server " .. server_url .. " 不是 ccvp 服务（/health 不匹配）")
-    end
-elseif probe_server(base) then
-    server_mode = true
-    server_url = base
+-- 分类输入
+local kind = nil          -- "task" | "video" | "pack"
+local task_id = nil
+local video_src = nil
+
+local function looks_like_task_id(s)
+    -- 上游 task_id 是 uuid4 的前 8 位十六进制；
+    -- 本版 ccvp 的 job id 是 fmt("%06x%03x")，9 位十六进制。
+    -- 两者都接受，长度限制 6..16 避免把短词误判成 id。
+    if #s < 6 or #s > 16 then return false end
+    return s:match("^%x+$") ~= nil
 end
 
-if server_mode then
-    print("Detected ccvp backend: " .. server_url)
-    -- 没有显式视频源时，base 就是源
-    if not opts.video_source then
-        opts.video_source = base
+--- 探测某个目录下是否有可解析的 manifest.json
+--- 静态包目录和视频 URL 都可能以 http(s) 开头，只能靠这个区分
+local function has_manifest(dir)
+    local url = dir:gsub("/+$", "") .. "/manifest.json"
+    local handle = http.get(url, { ["Accept"] = "application/json" }, false)
+    if not handle then return false end
+    local ok = handle.getResponseCode()
+    local body = handle.readAll()
+    handle.close()
+    if ok ~= 200 or type(body) ~= "string" or #body == 0 then return false end
+    local okj, data = pcall(textutils.unserializeJSON, body)
+    return okj and type(data) == "table" and type(data.frames) == "number"
+end
+
+do
+    -- 1. task_id
+    if looks_like_task_id(input) then
+        kind = "task"
+        task_id = input
+
+    -- 2. B 站
+    else
+        local ok_bili, bili = pcall(require, "bilibili")
+        local parsed = ok_bili and bili and bili.parse_url(input) or nil
+        if parsed then
+            print("Detected Bilibili URL: " .. input)
+            print("Resolving direct stream URLs (wbi signed)...")
+            local stream, err = bili.resolve(input, {
+                page = opts.page or 1,
+                prefer_height = opts.prefer_height or 360,
+                timeout = 20,
+            })
+            if not stream then
+                print("Bilibili resolve failed: " .. tostring(err))
+                return
+            end
+            print(("  %s  %s  %s"):format(
+                tostring(stream.title or "?"),
+                tostring(stream.quality_name or stream.quality or "?"),
+                stream.height and (tostring(stream.width) .. "x" .. tostring(stream.height)) or ""))
+            kind = "video"
+            video_src = stream.video_url
+
+        -- 3/4. URL 或本地路径：先看是不是静态包目录
+        elseif has_manifest(input) then
+            kind = "pack"
+
+        elseif input:match("^https?://") then
+            kind = "video"
+            video_src = input
+
+        else
+            -- 既不是 URL 也没有 manifest.json
+            kind = "pack"   -- 交给下面的 manifest 读取去报错，信息更具体
+        end
     end
 end
 
-if server_mode then
-    -- 组装打包参数：分辨率对齐当前显示后端
+-- 服务端可用性
+local server_ok = probe_server(server_url)
+if kind == "video" and not server_ok then
+    print("No ccvp backend at " .. server_url)
+    print("A backend is required to transcode video URLs.")
+    print("Start one with: ccvp serve -addr :8437")
+    print("Or point -server at an existing instance.")
+    return
+end
+if kind == "task" and not server_ok then
+    print("No ccvp backend at " .. server_url .. " (needed to resolve task ids)")
+    return
+end
+
+-- 防呆：把服务端地址当视频源是最常见的误用
+if kind == "video" and video_src then
+    local norm_src = video_src:gsub("/+$", "")
+    if norm_src == server_url then
+        print("That URL is the backend itself: " .. server_url)
+        print("Pass a video URL instead, e.g.:")
+        print("  play http://example.com/video.mp4 -server " .. server_url)
+        print("  play " .. server_url .. "/sources/demo.mp4 -server " .. server_url)
+        return
+    end
+end
+
+local base = nil
+local job_id = nil
+
+-- ---------------------------------------------------------------------
+-- 后端模式：创建/复用任务
+-- ---------------------------------------------------------------------
+if kind == "task" then
+    job_id = task_id
+    print("Playing existing job: " .. job_id)
+    base = server_url .. "/stream/" .. job_id
+
+elseif kind == "video" then
+    -- 分辨率对齐当前显示后端
     local pre_backend = renderer.detect({ debug = false, prefer = opts.backend or "directgpu" })
     local want_format = "jpg"
     local want_w, want_h = 64, 36
@@ -335,7 +388,7 @@ if server_mode then
     end
 
     local req_body = textutils.serializeJSON({
-        video_url = opts.video_source,
+        video_url = video_src,
         w = want_w,
         h = want_h,
         fps = opts.fps or 20,
@@ -345,13 +398,11 @@ if server_mode then
 
     print(("Requesting job: %dx%d @%dfps %s")
         :format(want_w, want_h, opts.fps or 20, want_format))
-    local handle, err = http.post(server_url .. "/api/jobs", req_body,
-        { ["Content-Type"] = "application/json" })
+    local handle, err = http.post(server_url .. "/api/jobs", req_body)
     if not handle then
         print("Job creation failed: " .. tostring(err))
         return
     end
-    local code = handle.getResponseCode()
     local body = handle.readAll()
     handle.close()
 
@@ -421,7 +472,9 @@ term.setCursorPos(1, 1)
 -- 这样下游代码（帧源、音频、HUD）完全不用区分两种模式。
 local manifest, merr
 
-if server_mode then
+if kind == "task" or kind == "video" then
+    -- 后端模式：没有静态 manifest.json，用任务快照合成等价结构，
+    -- 下游代码（帧源、音频、HUD）完全不区分两种模式。
     local h = http.get(server_url .. "/api/jobs/" .. job_id)
     if h then
         local sbody = h.readAll()
@@ -450,21 +503,31 @@ if server_mode then
             if tonumber(snap.frames_ready) and snap.frames_ready > 0 then
                 manifest.frames = math.max(manifest.frames, snap.frames_ready)
             end
+            if snap.status == "error" then
+                merr = "job error: " .. tostring(snap.error)
+            end
         end
     end
     if not manifest then
-        merr = "无法读取任务状态"
+        merr = merr or "无法读取任务状态"
     end
 else
+    -- 静态包：base 是包目录
+    base = input
+    if base:match("manifest%.json$") then
+        base = base:gsub("manifest%.json$", "")
+    end
+    if base:sub(-1) == "/" then base = base:sub(1, -2) end
     manifest, merr = fetch_json(base .. "/manifest.json")
 end
 
 if not manifest then
     print("Failed to read manifest: " .. tostring(merr))
-    if server_mode then
-        print("Job " .. tostring(job_id) .. " status unavailable")
+    if kind == "pack" then
+        print("Expected manifest.json under: " .. tostring(base))
+        print("Point at a ccvp backend instead with -server <url>")
     else
-        print("Make sure manifest.json exists (generated by pack) or point at a ccvp server")
+        print("Job " .. tostring(job_id) .. " on " .. server_url)
     end
     return
 end
