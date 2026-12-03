@@ -36,8 +36,8 @@
     },
     {
       "path": "play.lua",
-      "size": 60133,
-      "sha1": "4c0c80ef4870fad53141469bed57f2658a34cf93"
+      "size": 58606,
+      "sha1": "f5b0624b87df9fdaca427ff2e541d1a6ca770f3f"
     },
     {
       "path": "rangehttp.lua",
@@ -66,5 +66,5 @@
       "url": "https://git.liulikeji.cn/xingluo/cc_big_http/raw/branch/main/cc_big_http.lua"
     }
   ],
-  "total_bytes": 152984
+  "total_bytes": 151457
 }

@@ -67,12 +67,20 @@ SUPPORT = [
 ]
 
 
-def sha1_of(path: str) -> str:
-    h = hashlib.sha1()
+def read_normalized(path: str) -> bytes:
+    """按 LF 读取文件内容。
+
+    为什么必须归一化：仓库的 .gitattributes 把 *.lua 设为 `text eol=lf`，
+    所以**提交后**仓库里的文件一定是 LF；而 Windows 工作区里可能是 CRLF。
+    如果直接按磁盘字节算 size/sha1，清单记录的就是 CRLF 版本，
+    安装器拿到的却是 LF 版本，size 校验必然失败。
+    历史上 logo.lua / play.lua 都踩过这个坑（差值恰好等于行数）。
+
+    这里统一按 LF 计算，让清单描述「仓库里的字节」而不是「磁盘上的字节」。
+    """
     with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 16), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        data = fh.read()
+    return data.replace(b"\r\n", b"\n")
 
 
 def scan(root: str):
@@ -83,10 +91,11 @@ def scan(root: str):
         full = os.path.join(root, name)
         if not os.path.isfile(full):
             continue
+        data = read_normalized(full)
         files.append({
             "path": name,
-            "size": os.path.getsize(full),
-            "sha1": sha1_of(full),
+            "size": len(data),
+            "sha1": hashlib.sha1(data).hexdigest(),
         })
     return files, sorted(dirs)
 
