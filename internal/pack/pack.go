@@ -338,8 +338,11 @@ func NewRunner(opts Options) *Runner {
 	if opts.JPEGQuality <= 0 {
 		opts.JPEGQuality = 5
 	}
+	// tm_gpu 是真彩：wiki 明确颜色是 ARGB 32 位，imageFromBuffer 收
+	// unpacked ARGB。所以 pal8（256 色）没必要的损失画质，默认用 rgb24。
+	// pal8 仍可通过 -pix-fmt pal8 显式选择以省带宽（见 dither=none 处理）。
 	if opts.PixFmt == "" {
-		opts.PixFmt = "pal8"
+		opts.PixFmt = "rgb24"
 	}
 	if opts.Fit == "" {
 		opts.Fit = "pad"
@@ -484,6 +487,18 @@ func (r *Runner) transcodeVideo(ctx context.Context, w *FrameWriter, probe Probe
 
 	args := []string{"-hide_banner", "-nostdin", "-y"}
 	args = appendHeaderArgs(args, o.Headers)
+
+	// pal8 是 256 色调色板。ffmpeg 用 -pix_fmt pal8 直接转换时会做
+	// **有序抖动**（swscale 的默认 dither）来模拟更多颜色 —— 画面上就是
+	// 一层规则的全屏噪点。改用 palettegen + paletteuse=dither=none
+	// 关掉抖动：画面干净，而且因为噪点本身要占像素熵，文件反而更小
+	// （实测同帧 6286 -> 3863 字节）。
+	if o.Format != "jpg" && o.Format != "jpeg" && o.PixFmt == "pal8" {
+		vf += ",split[pga][pgb]" +
+			";[pga]palettegen=max_colors=256:stats_mode=single[pal]" +
+			";[pgb][pal]paletteuse=dither=none"
+	}
+
 	args = append(args, "-i", o.Input, "-an", "-sn", "-dn", "-vf", vf)
 	if o.Format == "jpg" || o.Format == "jpeg" {
 		args = append(args, "-q:v", strconv.Itoa(o.JPEGQuality),

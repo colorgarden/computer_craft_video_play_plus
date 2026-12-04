@@ -197,7 +197,7 @@ func cmdPack(args []string) {
 	fps := fs.Int("fps", 20, "抽帧帧率")
 	format := fs.String("format", "jpg", "jpg | png")
 	q := fs.Int("q", 5, "JPEG 质量")
-	pixFmt := fs.String("pix-fmt", "pal8", "png 像素格式")
+	pixFmt := fs.String("pix-fmt", "", "png 像素格式：rgb24（默认，真彩）| pal8（256 色）")
 	fit := fs.String("fit", "pad", "pad | fit | stretch")
 	noAudio := fs.Bool("no-audio", false, "不转音频")
 	audioSrc := fs.String("audio-src", "", "独立音频源（B 站 dash 音视频分离时用）")
