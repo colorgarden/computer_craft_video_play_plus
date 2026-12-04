@@ -285,7 +285,7 @@ do
     local ok, err, out, calls = run_play({ BASE, "-debug" })
     check("debug 模式正常", ok, err)
     local joined = table.concat(calls.texts, "|")
-    check("HUD 显示帧进度", joined:find("%d+/%d+") ~= nil, joined)
+    check("HUD 显示帧进度", joined:find("%d+/%d+") ~= nil, "texts=[" .. joined .. "]")
     check("HUD 显示 FPS", joined:find("A:%d") ~= nil, joined)
     check("HUD 显示时间轴", joined:find("t=") ~= nil, joined)
 end

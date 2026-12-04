@@ -553,6 +553,7 @@ term.setCursorPos(1, 1)
 -- 服务端模式下没有静态 manifest.json，用任务快照合成一份等价结构，
 -- 这样下游代码（帧源、音频、HUD）完全不用区分两种模式。
 local manifest, merr
+local job_status = nil   -- 开播时的任务状态，用于判断是否还需要边转边播
 
 if kind == "task" or kind == "video" then
     -- 后端模式：没有静态 manifest.json，用任务快照合成等价结构，
@@ -562,6 +563,7 @@ if kind == "task" or kind == "video" then
     if sbody and scode2 == 200 then
         local ok, snap = pcall(textutils.unserializeJSON, sbody)
         if ok and type(snap) == "table" then
+            job_status = tostring(snap.status or "")
             manifest = {
                 name = "job-" .. job_id,
                 fps = tonumber(snap.fps) or 20,
@@ -754,6 +756,32 @@ local audio_bps = audiosource.BYTES_PER_SECOND
 local audio_total = nil
 local audio_cfg = manifest.audio
 
+-- range 模式播放器：直接按字节窗口拉我们后端 ffmpeg 转出的 DFPWM。
+-- 抽成函数是为了在 speakerlib 握手失败时能随时回落。
+local function build_range_player()
+    if not audio_cfg or speaker_count == 0 then return false end
+    local tracks = audio_cfg.tracks or {}
+    local built = {}
+    for group, fname in pairs(tracks) do
+        built[group] = audiosource.track({
+            url = base .. "/" .. fname,
+            bytes_per_second = audio_bps,
+            timeout = opts.timeout,
+        })
+    end
+    local p = audiosource.player({
+        tracks = built,
+        speakers = speakers,
+        window_seconds = 2,
+        start_time = opts.start,
+        debug = opts.debug,
+    })
+    if not p:has_audio() then return false end
+    audio_player = p
+    audio_engine = "range"
+    return true
+end
+
 if opts.audio_mode ~= "off" and speaker_count > 0 and audio_cfg then
     local tracks = audio_cfg.tracks or {}
     audio_bps = tonumber(audio_cfg.bytes_per_second) or audiosource.BYTES_PER_SECOND
@@ -765,29 +793,7 @@ if opts.audio_mode ~= "off" and speaker_count > 0 and audio_cfg then
         if opts.audio_mode == "speakerlib" then
             print("[W] speakerlib missing, fallback to range mode")
         end
-        audio_engine = "range"
-    end
-
-    if audio_engine == "range" then
-        local built = {}
-        for group, fname in pairs(tracks) do
-            built[group] = audiosource.track({
-                url = base .. "/" .. fname,
-                bytes_per_second = audio_bps,
-                timeout = opts.timeout,
-            })
-        end
-        audio_player = audiosource.player({
-            tracks = built,
-            speakers = speakers,
-            window_seconds = 2,
-            start_time = opts.start,
-            debug = opts.debug,
-        })
-        if not audio_player:has_audio() then
-            audio_player = nil
-            audio_engine = nil
-        end
+        build_range_player()
     end
 
     local probe = audiosource.track({
@@ -799,9 +805,14 @@ if opts.audio_mode ~= "off" and speaker_count > 0 and audio_cfg then
     if sz then
         audio_total = sz / audio_bps
         print(("Audio: %s / %s (%s)"):format(util.human(sz), util.hms(audio_total), audio_engine))
+    else
+        -- probe 失败时不能静默：要么后端没产出音轨，要么 URL 404，
+        -- 这直接决定「没声音」该往哪查。
+        print(("[W] audio probe failed: %s"):format(tostring(base .. "/" .. main_fname)))
+        print("    DFPWM track may be missing (job packed without audio_url)")
     end
 elseif opts.audio_mode ~= "off" and not audio_cfg then
-    print("No audio track in this video")
+    print("No audio track in this video (job has no audio.dfpwm)")
 elseif opts.audio_mode ~= "off" then
     print("No speakers, playing muted")
 end
@@ -834,8 +845,11 @@ local function launch_speakerlib()
     local ok, tab = pcall(shell.openTab, util.unpack(argv))
     if not ok or not tab then
         print("[W] speakerlib launch failed: " .. tostring(tab))
+        print("    shell.openTab unavailable? (needs multishell)")
         return false
     end
+
+    print(("Speakerlib: tab %s, url %s"):format(tostring(tab), main_url))
 
     local here = multishell.getCurrent()
     multishell.setFocus(tab)
@@ -845,13 +859,26 @@ end
 
 local function wait_speakerlib_ready(timeout)
     if audio_engine ~= "speakerlib" then return true end
-    local timer = os.startTimer(timeout or 60)
+    timeout = timeout or 60
+    local timer = os.startTimer(timeout)
+    local waited = 0
     while true do
-        local ev, a = os.pullEvent()
+        local ev, a, b, c = os.pullEvent()
         if ev == "speakerlib_ready" and a == speakerlib_id then
             os.cancelTimer(timer)
+            -- 第 2 参是格式（dfpwm/ogg/audio），第 3 参是总长度
+            print(("Speakerlib ready: format=%s len=%s")
+                :format(tostring(b), tostring(c)))
             return true
+        elseif ev == "speakerlib_state" then
+            -- speakerlib 会推状态事件；收到就说明它活着，只是还没 ready
+            if opts.debug then
+                print(("  speakerlib_state: %s"):format(tostring(b)))
+            end
         elseif ev == "timer" and a == timer then
+            print(("[W] speakerlib not ready after %ds (id=%s)")
+                :format(timeout, tostring(speakerlib_id)))
+            print("    check the speakerlib tab for errors; audio stays muted")
             return false
         elseif ev == "terminate" then
             error("terminated", 0)
@@ -998,11 +1025,69 @@ local t_start = clock.seconds()
 -- 因为每次失败本身的耗时不确定（200ms 的绘制 vs 立即 miss）。
 local STARVE_TIMEOUT = 15
 
-local function video_clock()
-    if audio_engine == "range" and audio_player then
-        return audio_player:clock()
+-- 播放期间进度日志的间隔（秒）。用户明确要求「不要干等」，
+-- 所以非 -debug 模式也每 2 秒打一行。
+local LOG_INTERVAL = 2
+
+-- 任务是否还在转码（决定播到末尾时该收尾还是该等）
+local job_done = (kind == "pack")
+    or (job_status == "completed")
+    or (job_status == "error")
+
+--- 刷新任务状态，返回新的总帧数（取 max(快照 total, 已就绪帧数)）。
+--- 同时更新 framesource 的 ready，让 pumpCache 知道可以取到哪。
+local function refresh_horizon()
+    local body, code = safe_get(server_url .. "/api/jobs/" .. tostring(job_id),
+        { ["Accept"] = "application/json" }, false)
+    if not body or code ~= 200 then return nil end
+    local ok, snap = pcall(textutils.unserializeJSON, body)
+    if not ok or type(snap) ~= "table" then return nil end
+
+    if snap.status == "completed" or snap.status == "error" then
+        job_done = true
     end
-    return opts.start + (clock.seconds() - t_start)
+    local total = tonumber(snap.progress and snap.progress.frames_total) or 0
+    local ready = tonumber(snap.frames_ready) or 0
+    local best = math.max(total, ready)
+    if ready > (fsrc.ready or 0) then
+        fsrc.ready = ready
+    end
+    if best <= 0 then return nil end
+    return best
+end
+
+local function job_still_encoding()
+    return not job_done
+end
+
+--- 播放时钟。
+---
+--- range 模式下音频是主时钟（音画同步的基础），但有两个必须处理的偏差：
+---
+--- 1. **音频时钟天然领先**：它统计的是「已排入扬声器的字节量」，
+---    而我们一次喂一整个窗口（2 秒）。所以它比真实播放位置快最多一个窗口。
+---    不设上限的话，视频会跟着它飞——实测 0.3 秒内 target 从 1 跳到 41，
+---    一路冲到末尾直接「播完」。所以用墙钟做上限。
+---
+--- 2. **音频可能卡住**：还没喂上数据或扬声器阻塞时，字节量不再增长。
+---    这时必须退回墙钟，否则整个播放停摆（画面卡死、Drawn 个位数）。
+local AUDIO_CLOCK_MAX_LAG = 1.5   -- 秒，音频落后这么多就认为它卡住了
+
+local function video_clock()
+    local wall = opts.start + (clock.seconds() - t_start)
+    if audio_engine == "range" and audio_player then
+        local ac = audio_player:clock() or wall
+        if wall - ac > AUDIO_CLOCK_MAX_LAG then
+            state.audio_stalled = true
+            return wall                 -- 音频停摆，用墙钟兜住
+        end
+        state.audio_stalled = false
+        if ac > wall then
+            return wall                 -- 音频超前（窗口预喂），压回墙钟
+        end
+        return ac
+    end
+    return wall
 end
 
 -- ---------------------------------------------------------------------
@@ -1314,70 +1399,112 @@ local function playback_loop()
     state.last_decode_err = nil
 
     local buffered, lo, hi = cache_stats()
-    print(("Playback start: frame=%d cached=%d [%s..%s]")
-        :format(state.frame, buffered, tostring(lo), tostring(hi)))
+    print(("Playback start: frame=%d cached=%d [%s..%s] total=%d job=%s%s")
+        :format(state.frame, buffered, tostring(lo), tostring(hi),
+            total_frames,
+            tostring(job_status or "?"),
+            job_done and " (final)" or " (will extend while encoding)"))
 
     while state.running do
         local ev, a, b = os.pullEvent()
 
         if ev == "timer" and a == frame_timer then
-            -- 到点：决定画哪一帧
             local target = util.timeToFrame(video_clock(), fps)
+
+            -- 边转边播的关键：播到「当前已知末尾」时，若任务仍在转码，
+            -- 就刷新任务状态把 horizon 往前推，而不是判定结束。
+            -- total_frames 只是开播那一刻的快照。
             if target > total_frames then
-                state.running = false
-                state.stop_reason = "finished"
-                break
-            end
-            if target < 1 then target = 1 end
-
-            -- 追帧：落后超过 3 帧直接跳
-            if target > state.frame + 3 then
-                state.skipped = state.skipped + (target - state.frame)
-                state.frame = target
-            end
-
-            -- 选帧：优先目标帧，其次最近的已缓存帧（慢绘制时退化为慢动作）
-            local chosen = pickFrame(target)
-            if chosen then
-                if chosen > state.frame then
-                    state.skipped = state.skipped + (chosen - state.frame)
-                end
-                state.frame = chosen
-            end
-
-            if chosen then
-                local result = drawFrame(chosen)
-                if result == "ok" then
-                    if state.frame < total_frames then
-                        state.frame = state.frame + 1
+                if job_still_encoding() then
+                    local newtotal = refresh_horizon()
+                    if newtotal and newtotal > total_frames then
+                        print(("  transcoding: horizon %d -> %d (+%.1fs)")
+                            :format(total_frames, newtotal,
+                                (newtotal - total_frames) / fps))
+                        total_frames = newtotal
+                        duration = total_frames / fps
+                    else
+                        -- 还没有新帧产出：原地等，不推进播放时钟判定
+                        state.skipped = state.skipped + 1
+                        pumpCache()
+                        frame_timer = os.startTimer(frame_delay())
+                        target = nil
                     end
-                elseif result == "fail" then
-                    -- 解码失败：丢弃这一帧继续往前，避免卡死在同一帧
-                    state.skipped = state.skipped + 1
-                    if state.frame < total_frames then
-                        state.frame = state.frame + 1
-                    end
-                end
-            else
-                -- 一个可用帧都没有：等网络。按墙钟判定是否真饿死。
-                state.skipped = state.skipped + 1
-                state.nil_count = state.nil_count + 1
-                if opts.debug and state.nil_count <= 3 then
-                    local bn, blo, bhi = cache_stats()
-                    print(("[miss] target=%d frame=%d cached=%d [%s..%s] ready=%s")
-                        :format(target, state.frame, bn, tostring(blo), tostring(bhi),
-                            tostring(fsrc.ready)))
-                end
-                local stalled = clock.seconds() - (state.last_draw_at or t_start)
-                if stalled > STARVE_TIMEOUT then
+                else
                     state.running = false
-                    state.stop_reason = "starvation"
+                    state.stop_reason = "finished"
                     break
                 end
             end
 
+            if target then
+                if target > total_frames then
+                    state.running = false
+                    state.stop_reason = "finished"
+                    break
+                end
+                if target < 1 then target = 1 end
+
+                -- 追帧：落后超过 3 帧直接跳
+                if target > state.frame + 3 then
+                    state.skipped = state.skipped + (target - state.frame)
+                    state.frame = target
+                end
+
+                -- 选帧：优先目标帧，其次最近的已缓存帧（慢绘制退化为慢动作）
+                local chosen = pickFrame(target)
+                if chosen then
+                    if chosen > state.frame then
+                        state.skipped = state.skipped + (chosen - state.frame)
+                    end
+                    state.frame = chosen
+
+                    local result = drawFrame(chosen)
+                    if result == "ok" then
+                        if state.frame < total_frames then
+                            state.frame = state.frame + 1
+                        end
+                    elseif result == "fail" then
+                        state.skipped = state.skipped + 1
+                        if state.frame < total_frames then
+                            state.frame = state.frame + 1
+                        end
+                    end
+                else
+                    -- 一个可用帧都没有：等网络
+                    state.skipped = state.skipped + 1
+                    state.nil_count = state.nil_count + 1
+                    if opts.debug and state.nil_count <= 3 then
+                        local bn, blo, bhi = cache_stats()
+                        print(("[miss] target=%d frame=%d cached=%d [%s..%s] ready=%s")
+                            :format(target, state.frame, bn, tostring(blo),
+                                tostring(bhi), tostring(fsrc.ready)))
+                    end
+                    local stalled = clock.seconds() - (state.last_draw_at or t_start)
+                    if stalled > STARVE_TIMEOUT then
+                        state.running = false
+                        state.stop_reason = "starvation"
+                        break
+                    end
+                end
+            end
+
             pumpCache()
+
+            -- 进度日志：每 2 秒一行，让等待可见（不看 -debug 也有）
+            local nowS = clock.seconds()
+            if nowS - (state.last_log or 0) >= LOG_INTERVAL then
+                state.last_log = nowS
+                local bn, blo, bhi = cache_stats()
+                local wall = nowS - t_start
+                print(("  %s/%s  frame %d/%d  cache %d [%s..%s]  %d fps  %.0fs")
+                    :format(util.hms(wall), util.hms(duration),
+                        state.frame, total_frames, bn, tostring(blo), tostring(bhi),
+                        math.floor(state.fps_display or 0), wall))
+            end
+
             frame_timer = os.startTimer(frame_delay())
+
 
         elseif ev == "timer" and a == hud_timer then
             -- HUD 每秒刷新
@@ -1460,18 +1587,26 @@ end
 -- 启动（必须先启动音频，再进入播放循环）
 -- ---------------------------------------------------------------------
 if audio_engine == "speakerlib" then
-    if not launch_speakerlib() then
+    -- 握手等待不要太长：等不到就立刻回落到 range 模式，
+    -- 保证一定有声音（两者播的都是我们后端 ffmpeg 转出的 DFPWM）。
+    local launched = launch_speakerlib()
+    if not launched then
+        print("[W] speakerlib launch failed, falling back to range mode")
         audio_engine = nil
-    else
-        if not wait_speakerlib_ready(60) then
-            print("[W] speakerlib not ready, continuing muted")
-        else
-            os.queueEvent("speakerlib_resume", speakerlib_id)
+        build_range_player()
+    elseif not wait_speakerlib_ready(10) then
+        print("[W] speakerlib handshake timeout, falling back to range mode")
+        audio_engine = nil
+        if not build_range_player() then
+            print("[W] no speakers or no audio track, playing muted")
         end
+    else
+        os.queueEvent("speakerlib_resume", speakerlib_id)
     end
 end
 
-print("Starting playback (FPS: " .. fps .. ")")
+print(("Starting playback (FPS: %d, audio: %s)")
+    :format(fps, tostring(audio_engine or "muted")))
 state.running = true
 
 local ok, err = pcall(playback_loop)
@@ -1485,8 +1620,7 @@ local elapsed = clock.seconds() - t_start
 print("")
 if not ok then
     print("Interrupted: " .. tostring(err))
-elseif state.stop_reason == "starvation" then
-    print("No available video data.")
+elseif state.stop_reason == "starvation" then    print("No available video data.")
     print("Network too slow or frame size too large, try a smaller -size.")
     -- 诊断：区分"没取到帧"和"取到了但画不出来"
     local buffered, lo, hi = cache_stats()
@@ -1502,7 +1636,7 @@ elseif state.stop_reason == "starvation" then
             :format(avg, 1000 / math.max(1, fps)))
     end
 else
-    print("Playback finished")
+    print(("Playback finished (%s)"):format(tostring(state.stop_reason or "?")))
 end
 
 print("Play_Time: " .. util.hms(elapsed))
