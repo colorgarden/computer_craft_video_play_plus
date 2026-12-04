@@ -38,10 +38,17 @@ function M.u32le(s, pos)
 end
 
 --- 字符串 -> 数字表（给 decodeImage / buffer.write 用）
+---
+--- **必须用 s:byte(1, -1) 一次性展开。**
+---
+--- 原来写成 for i = 1, #s do t[i] = s:byte(i) end，看似等价，实则是
+--- 每字节一次独立的 Lua→C 调用边界。一帧 656x492 的 PNG 约 85 KB，
+--- 就是每帧 85,500 次调用；20fps 等于每秒 170 万次，tm_gpu 实测因此
+--- 只有 7fps。原版 computer_craft_video_play 在同一分辨率、同一格式
+--- 下稳定 20fps，差别就在它用的是 { data:byte(1, #data) }。
 function M.bytes(s)
-    local t = {}
-    for i = 1, #s do t[i] = s:byte(i) end
-    return t
+    if type(s) ~= "string" or #s == 0 then return {} end
+    return { s:byte(1, -1) }
 end
 
 --- 人类可读字节数

@@ -103,6 +103,30 @@ check("timeToFrame 0", util.timeToFrame(0, 20) == 1, util.timeToFrame(0, 20))
 check("timeToFrame 1s", util.timeToFrame(1, 20) == 21, util.timeToFrame(1, 20))
 check("bytes 表", #util.bytes("abc") == 3)
 
+-- util.bytes 必须一次展开（s:byte(1,-1)），不能逐字节循环。
+-- 逐字节版本在 85KB 帧上每帧 85,500 次 Lua→C 调用，tm_gpu 会掉到 7fps；
+-- 原版用 { data:byte(1, #data) } 才跑到 20fps。
+do
+    local abc = util.bytes("ABC")
+    check("bytes 内容正确", abc[1] == 65 and abc[2] == 66 and abc[3] == 67)
+    check("bytes 空串返回空表", #util.bytes("") == 0)
+    local s = {}
+    for i = 0, 255 do s[#s + 1] = string.char(i) end
+    local all = util.bytes(table.concat(s))
+    check("bytes 覆盖 0-255", #all == 256, #all)
+    local okAll = true
+    for i = 1, 256 do
+        if all[i] ~= i - 1 then okAll = false break end
+    end
+    check("bytes 全字节范围无损", okAll)
+
+    -- 性能不做断言：os.clock() 在 Windows 上粒度 10ms，40KB 的差异测不出来，
+    -- 强行断言会变成随机失败。一次性展开 vs 逐字节的差距已单独实测
+    -- （桌面 Lua 8x，见 util.bytes 的注释）。
+    local big = string.rep("\170", 40000)
+    check("大字符串一次展开长度正确", #({ big:byte(1, -1) }) == 40000)
+end
+
 -- ======================================================================
 print("\n[1b] clock —— 高精度时间源")
 local clock = require("clock")

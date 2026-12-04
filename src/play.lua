@@ -1061,8 +1061,16 @@ local job_done = (kind == "pack")
     or (job_status == "completed")
     or (job_status == "error")
 
---- 刷新任务状态，返回新的总帧数（取 max(快照 total, 已就绪帧数)）。
---- 同时更新 framesource 的 ready，让 pumpCache 知道可以取到哪。
+--- 刷新任务状态，返回**可播放的**总帧数。
+---
+--- 关键：转码中 `progress.frames_total` 只是估算值（duration*fps），
+--- 实际索引里可能还没有那么多帧。之前直接把它当成播放上限，结果把
+--- 播放头甩到根本不存在的帧上（真机出现 state.frame 冲到 13997，
+--- 而索引只有 1355 帧），然后必然饿死。
+---
+--- 所以：
+---   * 转码中 —— 只按已就绪帧数（索引长度，硬事实）推进
+---   * 已完成 —— 以 frames_total 为权威值
 local function refresh_horizon()
     local body, code = safe_get(server_url .. "/api/jobs/" .. tostring(job_id),
         { ["Accept"] = "application/json" }, false)
@@ -1070,17 +1078,26 @@ local function refresh_horizon()
     local ok, snap = pcall(textutils.unserializeJSON, body)
     if not ok or type(snap) ~= "table" then return nil end
 
-    if snap.status == "completed" or snap.status == "error" then
+    local finished = (snap.status == "completed") or (snap.status == "error")
+    if finished then
         job_done = true
     end
+
     local total = tonumber(snap.progress and snap.progress.frames_total) or 0
     local ready = tonumber(snap.frames_ready) or 0
-    local best = math.max(total, ready)
     if ready > (fsrc.ready or 0) then
         fsrc.ready = ready
     end
-    if best <= 0 then return nil end
-    return best
+
+    if finished then
+        -- 完成时 frames_total 才是可信的，两者取大
+        local best = math.max(total, ready)
+        if best <= 0 then return nil end
+        return best
+    end
+    -- 转码中：只报已经能在索引里读到的帧数
+    if ready <= 0 then return nil end
+    return ready
 end
 
 local function job_still_encoding()
