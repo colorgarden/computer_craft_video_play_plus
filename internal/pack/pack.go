@@ -28,6 +28,7 @@ const AudioBytesPerSecond = 6000
 type Options struct {
 	Input       string            // 本地路径或 http(s) URL
 	AudioInput  string            // 独立音频源（B 站 dash 音视频分离）；空则用 Input 的音轨
+	Cookie      string            // 传给 ffmpeg 的 Cookie（B 站高清晰度 CDN 需要登录态）
 	OutDir      string            // 输出目录
 	Width       int               // 目标宽
 	Height      int               // 目标高
@@ -376,6 +377,16 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 	o := r.Opts
 	if err := os.MkdirAll(o.OutDir, 0o755); err != nil {
 		return nil, err
+	}
+
+	// Cookie 并入 ffmpeg 的请求头。B 站高清晰度（720P 及以上）的 dash
+	// 直链通常要求带登录态，否则 CDN 直接 403。
+	if o.Cookie != "" {
+		if o.Headers == nil {
+			o.Headers = map[string]string{}
+		}
+		o.Headers["Cookie"] = o.Cookie
+		r.log("请求头: 已附加登录 Cookie")
 	}
 
 	probe, err := Prober(o.FFprobe, o.Input, o.Headers)

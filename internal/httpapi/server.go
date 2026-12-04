@@ -86,6 +86,9 @@ type createRequest struct {
 	// AudioURL 是独立音频源。B 站 dash 音视频分成两条 URL，
 	// video_url 只含视频轨；不给 audio_url 就转不出音频。
 	AudioURL  string `json:"audio_url"`
+	// Cookie 是调用方提供的登录态（B 站 SESSDATA）。720P 及以上的直链
+	// 通常要求带登录态，否则 CDN 403。
+	Cookie    string `json:"cookie"`
 	Width     int    `json:"w"`
 	Height    int    `json:"h"`
 	FPS       int    `json:"fps"`
@@ -133,6 +136,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	opts := pack.Options{
 		Input:       src,
 		AudioInput:  req.AudioURL,
+		Cookie:      req.Cookie,
 		Width:       req.Width,
 		Height:      req.Height,
 		FPS:         req.FPS,
