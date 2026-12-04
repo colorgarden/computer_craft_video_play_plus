@@ -161,6 +161,21 @@ do
     local s3 = bili.select_stream(play_info, { prefer_height = 2000 })
     check("目标超高时取最高", s3 and s3.height == 1080, s3 and s3.height)
 
+    -- available_heights 要如实反映「实际拿到哪些」，用于解释为什么没到 720P
+    local av = s3 and s3.available_heights or {}
+    check("报告可用高度", #av >= 3, #av)
+    check("可用高度降序", av[1] == 1080, av[1])
+
+    -- Cookie 解析：接受完整 k=v 和裸值
+    bili.set_cookie("SESSDATA=abc123")
+    check("cookie 完整形式", bili.get_cookie() == "SESSDATA=abc123", bili.get_cookie())
+    bili.set_cookie("abc123")
+    check("cookie 裸值自动补前缀", bili.get_cookie() == "SESSDATA=abc123", bili.get_cookie())
+    check("select 时标记已登录",
+        bili.select_stream(play_info, { prefer_height = 720 }).logged_in == true)
+    bili.set_cookie(nil)
+    check("清除 cookie", bili.get_cookie() == nil)
+
     -- 只有 durl
     local durl_info = {
         quality = 32,

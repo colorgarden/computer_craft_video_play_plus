@@ -47,6 +47,30 @@ local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 -- ======================================================================
 -- 基础 HTTP
 -- ======================================================================
+-- 登录 Cookie（SESSDATA）。没有它 B 站只给到 480P —— 实测未登录时
+-- accept_description 虽然列着 1080P/720P，但 dash 实际返回的视频流
+-- 最高只有 852x480。要 720P 及以上必须带登录态。
+local active_cookie = nil
+
+--- 设置/清除本次解析使用的 Cookie。
+--- 接受 "SESSDATA=xxx" 完整形式，也接受裸值 "xxx"。
+function M.set_cookie(v)
+    if type(v) ~= "string" or v == "" then
+        active_cookie = nil
+        return
+    end
+    v = v:gsub("^%s+", ""):gsub("%s+$", "")
+    if v:find("=", 1, true) then
+        active_cookie = v            -- 已是 k=v 形式
+    else
+        active_cookie = "SESSDATA=" .. v
+    end
+end
+
+function M.get_cookie()
+    return active_cookie
+end
+
 local function default_headers(extra)
     local h = {
         ["User-Agent"] = UA,
@@ -55,6 +79,9 @@ local function default_headers(extra)
         ["Accept"] = "application/json, text/plain, */*",
         ["Accept-Encoding"] = "identity",
     }
+    if active_cookie then
+        h["Cookie"] = active_cookie
+    end
     if extra then
         for k, v in pairs(extra) do h[k] = v end
     end
@@ -477,6 +504,17 @@ function M.select_stream(play_info, opts)
             end
         end
 
+        -- 收集实际拿到的所有高度，供调用方判断「为什么没到 720P」
+        local heights, seen = {}, {}
+        for _, v in ipairs(videos) do
+            local h = tonumber(v.height) or 0
+            if h > 0 and not seen[h] then
+                seen[h] = true
+                heights[#heights + 1] = h
+            end
+        end
+        table.sort(heights, function(a, b) return a > b end)
+
         return {
             kind = "dash",
             video_url = best.baseUrl or best.base_url or best.url,
@@ -486,6 +524,8 @@ function M.select_stream(play_info, opts)
             quality = tonumber(best.id),
             quality_name = QUALITY_NAMES[tonumber(best.id) or 0],
             codec = best.codecs,
+            available_heights = heights,
+            logged_in = active_cookie ~= nil,
             duration = tonumber(play_info.timelength) and play_info.timelength / 1000 or nil,
         }
     end

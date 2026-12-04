@@ -159,24 +159,29 @@ local function pick_speakers(self, group)
     return {}
 end
 
---- 把 PCM 推给一组扬声器，全部拒绝时等待 speaker_audio_empty
-local function push_pcm(list, pcm)
+--- 尝试把 PCM 推给一组扬声器。**绝不阻塞**。
+---
+--- 为什么不能等：CC 的 os.pullEvent() 无 filter 时会吞掉所有事件，
+--- 包括主循环正在等的 timer 和 http_success。之前在扬声器满时
+--- 进 while 等 speaker_audio_empty，会把 frame_timer 的事件吃掉，
+--- 主循环随即永远等一个不会再触发的 timer —— 表现就是
+--- 「播放一帧、放一小段音频、然后整个卡死」。
+---
+--- 现在只做一次尝试：推不进去就返回 false，由调用方把剩余数据
+--- 留在待发队列里，等主循环收到 speaker_audio_empty 再补推。
+local function try_push(list, pcm)
     if #list == 0 then return true end
-    local any = false
     for _, sp in ipairs(list) do
         local ok = false
         pcall(function() ok = sp.playAudio(pcm) end)
-        if ok then any = true end
+        if ok then return true end
     end
-    if any then return true end
-    -- 所有扬声器都满，等一个空位
-    local timer = os.startTimer(0.5)
-    while true do
-        local ev, arg = os.pullEvent()
-        if ev == "speaker_audio_empty" then return true end
-        if ev == "timer" and arg == timer then return false end
-        if ev == "terminate" then error("terminated", 0) end
-    end
+    return false
+end
+
+--- 兼容旧接口：不再等待，失败即返回 false
+local function push_pcm(list, pcm)
+    return try_push(list, pcm)
 end
 
 --- 解码并喂一个窗口。返回喂入的字节数
@@ -326,28 +331,61 @@ function Player:absorb(request, data)
 
     local bps = (request.track and request.track.bps) or M.BYTES_PER_SECOND
 
-    -- 把这条轨的所有窗口数据都喂进去（多轨时逐条处理）
-    for group, track in pairs(self.active) do
-        local decoder = self.decoders[group]
-        if not decoder then
-            decoder = require("cc.audio.dfpwm").make_decoder()
-            self.decoders[group] = decoder
-        end
-        local pcm = decoder(data)
-        local list = pick_speakers(self, group)
-        local i = 1
-        while i <= #pcm do
-            local stop = math.min(i + M.MAX_SAMPLES_PER_PLAY - 1, #pcm)
-            local slice = {}
-            for j = i, stop do slice[#slice + 1] = pcm[j] end
-            push_pcm(list, slice)
-            i = stop + 1
-        end
+    -- 只喂 request 指定的那条轨。之前对 self.active 里每条轨都喂同一份
+    -- data，多轨时会把同一条音轨重复播到所有扬声器上。
+    local group = request.group or "mix"
+    local track = request.track or self.active[group]
+    local decoder = self.decoders[group]
+    if not decoder then
+        decoder = require("cc.audio.dfpwm").make_decoder()
+        self.decoders[group] = decoder
     end
+    local pcm = decoder(data)
+
+    -- 切片塞进待发队列，然后尽量推出去；推不动的留到 speaker_audio_empty 再补
+    self.pending = self.pending or {}
+    self.pending[group] = self.pending[group] or {}
+    local q = self.pending[group]
+    local i = 1
+    while i <= #pcm do
+        local stop = math.min(i + M.MAX_SAMPLES_PER_PLAY - 1, #pcm)
+        local slice = {}
+        for j = i, stop do slice[#slice + 1] = pcm[j] end
+        q[#q + 1] = slice
+        i = stop + 1
+    end
+    self:flush()
 
     self.bytes_fed = self.bytes_fed + #data
     self.nextTime = (self.inflightTime or self.nextTime) + #data / bps
+    self.queued_bytes = self:queued()
     return #data
+end
+
+--- 待发队列里还剩多少片
+function Player:queued()
+    local n = 0
+    for _, q in pairs(self.pending or {}) do n = n + #q end
+    return n
+end
+
+--- 尽量把待发队列推给扬声器。**不阻塞**。
+--- 主循环收到 speaker_audio_empty 时调它补推。
+--- 返回是否全部推完。
+function Player:flush()
+    self.pending = self.pending or {}
+    local all = true
+    for group, q in pairs(self.pending) do
+        local list = pick_speakers(self, group)
+        while #q > 0 do
+            if not try_push(list, q[1]) then
+                all = false
+                break
+            end
+            table.remove(q, 1)
+        end
+    end
+    return all
 end
 
 M.Player = Player

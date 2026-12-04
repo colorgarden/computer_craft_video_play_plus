@@ -367,6 +367,33 @@ do
     check("继续推进", math.abs(p:clock() - 1.0) < 1e-6, p:clock())
 end
 
+-- 回归：扬声器满时**绝不能阻塞**。
+-- 真机症状：播放一帧、放一小段音频，然后整个卡死。
+-- 原因：旧 push_pcm 在扬声器满时进 while os.pullEvent() 等
+-- speaker_audio_empty，把主循环的 frame_timer 事件吃掉了，
+-- 主循环于是永远等一个不会再触发的 timer。
+do
+    local full_speaker = { playAudio = function() return false end }
+    local tracks = { mix = audiosource.track({ url = BASE .. "/audio.dfpwm" }) }
+    local p = audiosource.player({
+        tracks = tracks, speakers = { main = { full_speaker }, left = {}, right = {} },
+        window_seconds = 0.5, start_time = 0,
+    })
+
+    -- absorb 必须立刻返回，不能卡住
+    local req = p:pump()
+    local t0 = os.clock()
+    p:absorb(req, string.rep("\0", 3000))
+    local dt = os.clock() - t0
+    check("扬声器满时 absorb 立即返回", dt < 0.05, dt)
+    check("未发出的数据进了待发队列", p:queued() > 0, p:queued())
+
+    -- flush 不能阻塞
+    local okFlush = p:flush()
+    check("flush 不阻塞且返回 false", okFlush == false, tostring(okFlush))
+    check("队列仍在", p:queued() > 0, p:queued())
+end
+
 -- ======================================================================
 print("\n[5] renderer —— tm_gpu 后端")
 local renderer = require("renderer")

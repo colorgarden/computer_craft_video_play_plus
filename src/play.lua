@@ -69,6 +69,7 @@ Options:
     -fps <N>        请求后端打包的帧率（默认 20）
     -batch <N>      单次 Range 取帧数（默认 10）
     -pack-size WxH  后端打包尺寸（默认跟随显示尺寸，如 320x180）
+    -cookie <SESSDATA>  B站登录 Cookie（未登录最高 480P）
     -audio <mode>   speakerlib（默认）| range | off
     -page <N>       B 站分 P 序号
     -height <N>     B 站优先清晰度高度
@@ -166,6 +167,7 @@ Options:
   -fps <N>         Target fps for backend packing (default 20)
   -batch <N>       Frames per Range request (default 10)
   -pack-size WxH   Backend packing size (default: display size, e.g. 320x180)
+  -cookie <SESSDATA> Bilibili login cookie (480p max without it)
   -loop            Loop playback
   -help            Show this help
 ]]
@@ -235,6 +237,10 @@ do
             i = i + 1
         elseif a == "-pack-size" and nxt then
             opts.pack_size = nxt
+            i = i + 1
+        elseif a == "-cookie" and nxt then
+            -- B 站登录 Cookie（SESSDATA）。未登录只给到 480P。
+            opts.cookie = nxt
             i = i + 1
         elseif a == "-t" and nxt then
             opts.start = math.max(0, tonumber(nxt) or 0)
@@ -351,10 +357,16 @@ do
         local parsed = ok_bili and bili and bili.parse_url(input) or nil
         if parsed then
             print("Detected Bilibili URL: " .. input)
-            print("Resolving direct stream URLs (wbi signed)...")
+            -- Cookie（SESSDATA）决定清晰度上限：未登录 B 站只给到 480P。
+            if opts.cookie and bili.set_cookie then
+                bili.set_cookie(opts.cookie)
+                print("Using login cookie (higher qualities unlocked)")
+            end
+            local want_h = opts.prefer_height or 360
+            print(("Resolving direct stream URLs (wbi signed, target %dp)..."):format(want_h))
             local stream, err = bili.resolve(input, {
                 page = opts.page or 1,
-                prefer_height = opts.prefer_height or 360,
+                prefer_height = want_h,
                 timeout = 20,
             })
             if not stream then
@@ -365,6 +377,18 @@ do
                 tostring(stream.title or "?"),
                 tostring(stream.quality_name or stream.quality or "?"),
                 stream.height and (tostring(stream.width) .. "x" .. tostring(stream.height)) or ""))
+            -- 没拿到目标清晰度时说清原因，避免以为参数没生效
+            local got_h = tonumber(stream.height) or 0
+            if got_h > 0 and got_h < want_h then
+                local av = stream.available_heights or {}
+                local maxh = av[1] or got_h
+                print(("  [W] requested %dp but got %dp (max available %dp)")
+                    :format(want_h, got_h, maxh))
+                if not stream.logged_in then
+                    print("      not logged in: Bilibili caps unauthenticated at 480p")
+                    print("      pass -cookie <SESSDATA> to unlock 720p/1080p")
+                end
+            end
             kind = "video"
             video_src = stream.video_url
             -- B 站 dash 的音视频是**分开的两条 URL**：video_url 只是纯视频轨，
@@ -463,6 +487,9 @@ elseif kind == "video" then
         video_url = video_src,
         -- B 站 dash 的独立音频轨。后端会用第二条输入转 DFPWM。
         audio_url = audio_src,
+        -- 登录 Cookie：有些 CDN（尤其高清晰度）对未登录请求返回 403，
+        -- 后端会把它一起传给 ffmpeg。只在用户显式给了 -cookie 时才发送。
+        cookie = opts.cookie,
         w = want_w,
         h = want_h,
         fps = opts.fps or 20,
@@ -1124,7 +1151,10 @@ local function startRequest(url, headers, meta)
     local sep = url:find("?", 1, true) and "&" or "?"
     local fullURL = url .. sep .. "_ccvp=" .. token
 
-    local ok, err = http.request({
+    -- http.request 在并发超限时会**抛异常**（HTTPAPI: "Too many ongoing
+    -- HTTP requests"），不是返回 false。主循环里必须兜住，否则一次抛出
+    -- 就会中断整个播放。
+    local okCall, ok, err = pcall(http.request, {
         url = fullURL,
         headers = headers,
         binary = true,
@@ -1132,6 +1162,9 @@ local function startRequest(url, headers, meta)
         redirect = true,
         timeout = opts.timeout or 20,
     })
+    if not okCall then
+        return nil, "http.request threw: " .. tostring(ok)
+    end
     if not ok then
         return nil, tostring(err)
     end
@@ -1538,6 +1571,13 @@ local function playback_loop()
                 rend:text(2, 2, tostring(manifest.name or "ccvp"))
             end
             hud_timer = os.startTimer(0.5)
+
+        elseif ev == "speaker_audio_empty" then
+            -- 扬声器腾出空位：把积压的音频补推出去。
+            -- 绝不能在这个处理里阻塞等待，否则会吞掉主循环的 timer。
+            if audio_player and audio_player.flush then
+                audio_player:flush()
+            end
 
         elseif ev == "timer" and audio_timer and a == audio_timer then
             -- 音频：按时间窗口拉 DFPWM（单窗口在飞）
